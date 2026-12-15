@@ -199,7 +199,7 @@ func TestBashBlockCollapsesToFirstLineByDefault(t *testing.T) {
 	if strings.Contains(got, "line 19") {
 		t.Fatalf("collapsed bash output should hide everything past the first line, got %q", got)
 	}
-	if !strings.Contains(got, "click to expand") {
+	if !strings.Contains(got, "ctrl+o expands") {
 		t.Fatalf("collapsed bash output should hint that it can be expanded, got %q", got)
 	}
 	if ref == nil || ref.id != "t1" {

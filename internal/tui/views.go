@@ -40,10 +40,43 @@ func (a *App) frame(content string) string {
 // TS reserves this width whenever the sidebar is visible at all, docked or
 // not — see wide()/viewChat for the docked-vs-overlay render split.
 func (a *App) sidebarWidth() int {
-	if a.sidebar && a.active != nil {
-		return 42
+	if a.wide() && a.sidebarShown() {
+		return sidebarColumns
 	}
 	return 0
+}
+
+// sidebarColumns is the sidebar's fixed width, docked or as a drawer.
+const sidebarColumns = 42
+
+// sidebarShown reports whether the sidebar is on screen. Docked (wide) it
+// follows a.sidebar, on by default. At or below the breakpoint it is a drawer
+// that starts closed and follows a.sidebarDrawer instead: a drawer that is
+// open by default covers 42 of an 80-column terminal's cells, which left the
+// chat about 35 columns and, at 40 columns, no visible prompt at all.
+func (a *App) sidebarShown() bool {
+	if a.active == nil {
+		return false
+	}
+	if a.wide() {
+		return a.sidebar
+	}
+	return a.sidebarDrawer
+}
+
+// toggleSidebar flips whichever of the two the current width shows: the
+// docked column or the drawer. They are separate so closing the drawer on a
+// narrow terminal does not also hide the column after the window is widened.
+func (a *App) toggleSidebar() tea.Cmd {
+	if a.wide() {
+		a.sidebar = !a.sidebar
+	} else {
+		a.sidebarDrawer = !a.sidebarDrawer
+	}
+	if a.sidebarShown() {
+		return a.loadSidebarTodos()
+	}
+	return nil
 }
 
 // wide mirrors Session's `wide = width > 120`: above it the sidebar docks as
@@ -281,9 +314,10 @@ func (a *App) viewChat() string {
 			return a.frame(joined)
 		}
 		// Narrow terminal: TS overlays the sidebar as a right-aligned drawer
-		// over a dimmed backdrop instead of a docked column (the chat column
-		// still reserves the same 42 columns either way — see
-		// sidebarWidth). The backdrop dim has no lipgloss equivalent (same
+		// over a dimmed backdrop instead of a docked column. Unlike TS the
+		// drawer starts closed and reserves no chat columns (see
+		// sidebarShown): it is opened on demand and covers the chat while it
+		// is up. The backdrop dim has no lipgloss equivalent (same
 		// limitation noted on the dialog backdrop in dialogs.go), so the
 		// chat content underneath stays undimmed.
 		return a.frame(a.compositeSidebarOverlay(main, sidebar))
@@ -319,6 +353,12 @@ func (a *App) compositeSidebarOverlay(base, panel string) string {
 	for i, pline := range strings.Split(panel, "\n") {
 		if i >= len(baseLines) {
 			break
+		}
+		if a.mono && left > 0 {
+			// No panel background to mark the drawer's edge without color:
+			// a rule down its left side does it instead.
+			baseLines[i] = sliceCells(baseLines[i], 0, left-1) + "│" + pline
+			continue
 		}
 		baseLines[i] = sliceCells(baseLines[i], 0, left) + pline
 	}
@@ -505,91 +545,6 @@ func formatTokens(count int) string {
 		return fmt.Sprintf("%.1fK", float64(count)/1000)
 	}
 	return fmt.Sprintf("%d", count)
-}
-
-// questionBanner renders a pending ask from the question tool (which is what
-// plan_enter and plan_exit go through). It shares the permission banner's
-// slot and shape — both are a blocked turn asking the user something — but is
-// keyed on Primary rather than Warning: a question is a choice, not a risk.
-//
-// Returns "" when nothing is pending, which is what keeps it out of the
-// layout's height budget.
-func (a *App) questionBanner() string {
-	prompt := a.currentQuestion()
-	if prompt == nil {
-		return ""
-	}
-
-	button := func(label string, selected, ticked bool) string {
-		mark := ""
-		if prompt.Multiple {
-			// Multi-select needs the chosen set visible even for the options
-			// the cursor is not on; the highlight alone cannot show both.
-			mark = "○ "
-			if ticked {
-				mark = "● "
-			}
-		}
-		return a.permissionButton(mark+label, selected, a.theme.Primary)
-	}
-	buttons := make([]string, 0, len(prompt.Options))
-	for i, option := range prompt.Options {
-		buttons = append(buttons, button(option.Label, a.questionChoice == i, a.questionPicked[i]))
-	}
-
-	hints := a.hintPair("⇆", "select")
-	if prompt.Multiple {
-		hints += "  " + a.hintPair("space", "toggle")
-	}
-	hints += "  " + a.hintPair("enter", "confirm") +
-		"  " + a.hintPair("esc", "skip")
-
-	barLeft := strings.Join(buttons, " ")
-	inner := a.contentWidth() - 1 - 5
-	gap := inner - lipgloss.Width(barLeft) - lipgloss.Width(hints)
-	bar := barLeft
-	if gap >= 1 {
-		bar += strings.Repeat(" ", gap) + hints
-	} else {
-		bar += "\n" + hints
-	}
-	barStyle := lipgloss.NewStyle().
-		Background(a.theme.BackgroundElement).
-		PaddingTop(1).
-		PaddingBottom(1).
-		PaddingLeft(2).
-		PaddingRight(3).
-		Width(a.contentWidth() - 1)
-
-	header := prompt.Header
-	if header == "" {
-		header = "Question"
-	}
-	// With several questions in one request, say where the user is: answering
-	// the first of three and seeing no progress is indistinguishable from the
-	// banner having failed to advance.
-	if total := len(a.question.Questions); total > 1 {
-		header = fmt.Sprintf("%s (%d/%d)", header, a.questionIndex+1, total)
-	}
-	content := []string{
-		lipgloss.JoinHorizontal(lipgloss.Top,
-			a.styles().Text.Render("?"), " ", a.styles().Text.Render(header)),
-	}
-	body := strings.Join(wrapWords(prompt.Question, a.contentWidth()-6), "\n")
-	if body != "" {
-		content = append(content, "", a.styles().Muted.Render(body))
-	}
-	if len(prompt.Options) > 0 {
-		// The highlighted option's description, which is where the question
-		// tool puts the consequence of each choice.
-		if description := prompt.Options[min(a.questionChoice, len(prompt.Options)-1)].Description; description != "" {
-			content = append(content, "", a.styles().Muted.Render(
-				strings.Join(wrapWords(description, a.contentWidth()-6), "\n")))
-		}
-	}
-
-	style := a.splitBorderPanelCustom(withLeftBorder(a.contentWidth()-2), a.theme.Primary, 1, 3)
-	return style.Render(strings.Join(content, "\n")) + "\n" + barStyle.Render(bar)
 }
 
 // askBanner is whichever blocking prompt the active session is parked on.
@@ -1089,7 +1044,7 @@ func mcpHasFailure(servers []client.MCPServer) bool {
 // terminal height with the session title, Context usage, the todo list, and
 // the "• GoCode version" footer pinned to the bottom.
 func (a *App) sidebarView() string {
-	if !a.sidebar || a.active == nil {
+	if !a.sidebarShown() {
 		return ""
 	}
 	width := 42

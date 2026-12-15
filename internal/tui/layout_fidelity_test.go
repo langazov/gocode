@@ -32,6 +32,7 @@ func chatViewWithSidebar(t *testing.T, width int) string {
 	app.view = viewChat
 	app.active = &client.Session{ID: "ses_1", Title: "Sidebar Test Session"}
 	app.sidebar = true
+	app.sidebarDrawer = true
 	return app.View()
 }
 
@@ -62,6 +63,41 @@ func TestSidebarOverlayWhenNarrow(t *testing.T) {
 	assertRectangular(t, view)
 	if !strings.Contains(view, "Sidebar Test Session") {
 		t.Fatalf("overlaid sidebar should show the session title, got:\n%s", view)
+	}
+}
+
+// At or below the breakpoint the sidebar is a drawer that starts closed and
+// reserves no chat columns: left open by default it covered 42 of an
+// 80-column terminal's cells and, at 40 columns, the whole prompt.
+func TestSidebarDrawerStartsClosedWhenNarrow(t *testing.T) {
+	app := newTestApp(t, "http://example.invalid")
+	app.width, app.height = 80, 24
+	app.view = viewChat
+	app.active = &client.Session{ID: "ses_1", Title: "Sidebar Test Session"}
+
+	if app.sidebarShown() {
+		t.Fatal("drawer should start closed on a narrow terminal")
+	}
+	if got, want := app.chatWidth(), 80-4; got != want {
+		t.Fatalf("chatWidth = %d, want %d (no columns reserved for a closed drawer)", got, want)
+	}
+	if strings.Contains(app.View(), "Sidebar Test Session") {
+		t.Fatal("closed drawer must not render")
+	}
+
+	app.toggleSidebar()
+	if !app.sidebarShown() || !strings.Contains(app.View(), "Sidebar Test Session") {
+		t.Fatal("toggle should open the drawer")
+	}
+	if got, want := app.chatWidth(), 80-4; got != want {
+		t.Fatalf("chatWidth with drawer open = %d, want %d (a drawer overlays, it does not squeeze)", got, want)
+	}
+
+	// Widening docks the column again: the drawer's state is separate.
+	app.toggleSidebar()
+	app.width = 140
+	if !app.sidebarShown() {
+		t.Fatal("docked sidebar should still be on after the drawer was closed")
 	}
 }
 

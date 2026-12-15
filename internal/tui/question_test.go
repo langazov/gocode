@@ -38,6 +38,12 @@ func bannerKey(name string) tea.KeyMsg {
 		return tea.KeyPressMsg{Code: tea.KeyLeft}
 	case "space":
 		return tea.KeyPressMsg{Code: tea.KeySpace, Text: " "}
+	case "up":
+		return tea.KeyPressMsg{Code: tea.KeyUp}
+	case "down":
+		return tea.KeyPressMsg{Code: tea.KeyDown}
+	case "backspace":
+		return tea.KeyPressMsg{Code: tea.KeyBackspace}
 	}
 	return tea.KeyPressMsg{Code: []rune(name)[0], Text: name}
 }
@@ -133,7 +139,9 @@ func TestQuestionAnswersEveryPromptBeforeReplying(t *testing.T) {
 	if !strings.Contains(app.View(), "Second?") {
 		t.Fatal("the banner did not advance to the second prompt")
 	}
-	driveCmd(t, app, app.handleKey(bannerKey("right")))
+	// down, not right: with several prompts the horizontal keys move
+	// between them and the vertical ones between options.
+	driveCmd(t, app, app.handleKey(bannerKey("down")))
 	driveCmd(t, app, app.handleKey(bannerKey("enter")))
 
 	if len(api.answered) != 1 {
@@ -211,8 +219,8 @@ func TestQuestionRefetchKeepsProgress(t *testing.T) {
 	if app.questionIndex != 1 {
 		t.Fatalf("questionIndex = %d, want 1", app.questionIndex)
 	}
-	if len(app.questionAnswers) != 1 {
-		t.Fatalf("the first answer was lost: %v", app.questionAnswers)
+	if len(app.questionDrafts) == 0 || !app.questionDrafts[0].answered {
+		t.Fatalf("the first answer was lost: %+v", app.questionDrafts)
 	}
 }
 
@@ -302,5 +310,175 @@ func TestPermissionAskEventAlsoTriggersRefetch(t *testing.T) {
 
 	if !app.applySnapshot(state.snapshot(0)).asks {
 		t.Fatal("a permission ask should refetch too")
+	}
+}
+
+func threeQuestions() client.QuestionRequest {
+	return client.QuestionRequest{
+		ID: "que_9", SessionID: "ses_1",
+		Questions: []client.QuestionPrompt{
+			{Question: "Which database?", Header: "Database", Options: []client.QuestionOption{
+				{Label: "Postgres", Description: "What production already runs"},
+				{Label: "SQLite", Description: "Single file, no concurrent writers"},
+			}},
+			{Question: "Which features?", Header: "Features", Multiple: true, Options: []client.QuestionOption{
+				{Label: "Metrics", Description: "Prometheus endpoint"},
+				{Label: "Tracing", Description: "OTLP spans"},
+			}},
+		},
+	}
+}
+
+func typeAnswer(t *testing.T, app *App, text string) {
+	t.Helper()
+	for _, r := range text {
+		driveCmd(t, app, app.handleKey(tea.KeyPressMsg{Code: r, Text: string(r)}))
+	}
+}
+
+// Every option's description is on screen at once: comparing two options
+// used to mean arrowing between them, since only the highlighted one's
+// description was shown.
+func TestQuestionShowsEveryOptionWithItsDescription(t *testing.T) {
+	_, server := newMockAPI(t)
+	app := newTestApp(t, server.URL)
+	openSession(t, app)
+	app.applyQuestions([]client.QuestionRequest{threeQuestions()})
+
+	view := stripANSI(app.View())
+	for _, want := range []string{
+		"Which database?", "1. Postgres", "What production already runs",
+		"2. SQLite", "Single file, no concurrent writers", "3. " + customAnswerLabel,
+		"Database", "Features",
+	} {
+		if !strings.Contains(view, want) {
+			t.Errorf("question view is missing %q", want)
+		}
+	}
+}
+
+// The question tool tells the model a "Type your own answer" option is added
+// automatically. The interface never offered one.
+func TestQuestionCustomAnswerIsSent(t *testing.T) {
+	api, server := newMockAPI(t)
+	app := newTestApp(t, server.URL)
+	openSession(t, app)
+	app.applyQuestions([]client.QuestionRequest{planQuestion()})
+
+	driveCmd(t, app, app.handleKey(bannerKey("3"))) // the custom row
+	if !app.questionTyping {
+		t.Fatal("picking the custom row should open its text input")
+	}
+	typeAnswer(t, app, "ask me latex")
+	driveCmd(t, app, app.handleKey(bannerKey("backspace")))
+	driveCmd(t, app, app.handleKey(bannerKey("r")))
+	driveCmd(t, app, app.handleKey(bannerKey("enter")))
+
+	if got := api.answered; len(got) != 1 || len(got[0]) != 1 || len(got[0][0]) != 1 || got[0][0][0] != "ask me later" {
+		t.Fatalf("answers = %v, want [[ask me later]]", got)
+	}
+}
+
+// esc while typing goes back to the options and keeps the text; it must not
+// dismiss the request the way esc on the list does.
+func TestQuestionEscWhileTypingReturnsToOptions(t *testing.T) {
+	api, server := newMockAPI(t)
+	app := newTestApp(t, server.URL)
+	openSession(t, app)
+	app.applyQuestions([]client.QuestionRequest{planQuestion()})
+
+	driveCmd(t, app, app.handleKey(bannerKey("3")))
+	typeAnswer(t, app, "hm")
+	driveCmd(t, app, app.handleKey(bannerKey("esc")))
+
+	if app.question == nil || app.questionTyping {
+		t.Fatal("esc while typing should return to the option list")
+	}
+	if len(api.rejected) != 0 {
+		t.Fatal("esc while typing must not reject the request")
+	}
+	if app.questionDrafts[0].custom != "hm" {
+		t.Fatalf("typed text was lost: %q", app.questionDrafts[0].custom)
+	}
+}
+
+// A number key answers a single-select outright and ticks a multi-select.
+func TestQuestionNumberKeys(t *testing.T) {
+	api, server := newMockAPI(t)
+	app := newTestApp(t, server.URL)
+	openSession(t, app)
+	app.applyQuestions([]client.QuestionRequest{threeQuestions()})
+
+	driveCmd(t, app, app.handleKey(bannerKey("2"))) // SQLite, moves on
+	if app.questionIndex != 1 {
+		t.Fatalf("questionIndex = %d, want 1 after answering the first", app.questionIndex)
+	}
+	driveCmd(t, app, app.handleKey(bannerKey("1")))
+	driveCmd(t, app, app.handleKey(bannerKey("2")))
+	driveCmd(t, app, app.handleKey(bannerKey("1"))) // untick Metrics again
+	if len(api.answered) != 0 {
+		t.Fatal("ticking a multi-select must not send anything")
+	}
+	driveCmd(t, app, app.handleKey(bannerKey("enter")))
+
+	got := api.answered
+	if len(got) != 1 || len(got[0]) != 2 || got[0][0][0] != "SQLite" || len(got[0][1]) != 1 || got[0][1][0] != "Tracing" {
+		t.Fatalf("answers = %v, want [[SQLite] [Tracing]]", got)
+	}
+}
+
+// left/right move between the questions of one request, so an earlier answer
+// can be changed before anything is sent.
+func TestQuestionGoBackAndChangeAnAnswer(t *testing.T) {
+	api, server := newMockAPI(t)
+	app := newTestApp(t, server.URL)
+	openSession(t, app)
+	app.applyQuestions([]client.QuestionRequest{threeQuestions()})
+
+	driveCmd(t, app, app.handleKey(bannerKey("enter"))) // Postgres
+	driveCmd(t, app, app.handleKey(bannerKey("left")))  // back to the first
+	if app.questionIndex != 0 {
+		t.Fatalf("questionIndex = %d, want 0", app.questionIndex)
+	}
+	if !strings.Contains(stripANSI(app.View()), "✓ Database") {
+		t.Error("an answered question should be ticked in the header strip")
+	}
+	driveCmd(t, app, app.handleKey(bannerKey("down")))
+	driveCmd(t, app, app.handleKey(bannerKey("enter"))) // SQLite instead
+	if app.questionIndex != 1 {
+		t.Fatalf("questionIndex = %d, want 1 (the unanswered one)", app.questionIndex)
+	}
+	driveCmd(t, app, app.handleKey(bannerKey("enter"))) // Metrics (highlighted)
+
+	got := api.answered
+	if len(got) != 1 || got[0][0][0] != "SQLite" || got[0][1][0] != "Metrics" {
+		t.Fatalf("answers = %v, want [[SQLite] [Metrics]]", got)
+	}
+}
+
+// The hint bar and the question must survive a short terminal: the option
+// list is what windows.
+func TestQuestionFitsAShortTerminal(t *testing.T) {
+	_, server := newMockAPI(t)
+	app := newTestApp(t, server.URL)
+	openSession(t, app)
+	app.width, app.height = 60, 16
+	request := threeQuestions()
+	request.Questions[0].Question = "Which database should the new service use for its primary store? " +
+		"This decides the migration tooling and the driver we add, and it is long enough to wrap."
+	for i := 0; i < 8; i++ {
+		request.Questions[0].Options = append(request.Questions[0].Options,
+			client.QuestionOption{Label: "Extra " + string(rune('A'+i)), Description: "Another choice"})
+	}
+	app.applyQuestions([]client.QuestionRequest{request})
+
+	view := stripANSI(app.View())
+	if got := strings.Count(view, "\n") + 1; got > app.height {
+		t.Fatalf("view is %d rows on a %d-row terminal", got, app.height)
+	}
+	for _, want := range []string{"Which database", "esc dismiss", "more", "1. Postgres"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("short view is missing %q:\n%s", want, view)
+		}
 	}
 }

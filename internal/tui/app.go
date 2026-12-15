@@ -85,8 +85,17 @@ type App struct {
 	// overlay is the open dialog shell (nil while none is open). See
 	// internal/tui/dialog: every dialog is a huh.Form wrapped in the Shell
 	// that owns the panel chrome and keyboard contract.
-	overlay           *dialog.Shell
-	sidebar           bool
+	overlay *dialog.Shell
+	// sessionsShell and statsShell remember which mounted dialog is the
+	// sessions list and the stats panel, so a session list that arrives
+	// while one is open can refresh it (compared against overlay, never
+	// dereferenced on their own).
+	sessionsShell *dialog.Shell
+	statsShell    *dialog.Shell
+	sidebar       bool
+	// sidebarDrawer is the narrow-terminal drawer's open state (see
+	// sidebarShown); a.sidebar is the docked column's.
+	sidebarDrawer     bool
 	sidebarTodos      []client.Todo
 	timestamps        bool
 	activeModel       string
@@ -119,13 +128,15 @@ type App struct {
 
 	// question is the pending ask blocking the active session's turn, and
 	// questionIndex which of its prompts is being answered — a request may
-	// carry several, answered in order, with questionAnswers accumulating the
-	// settled ones until the whole set can be replied at once.
-	question        *client.QuestionRequest
-	questionIndex   int
-	questionChoice  int
-	questionPicked  map[int]bool // multi-select: option indices toggled on
-	questionAnswers [][]string
+	// carry several, replied to all at once when each has an answer.
+	question      *client.QuestionRequest
+	questionIndex int
+	// questionDrafts holds one in-progress answer per prompt of the request
+	// (see question.go), so moving between prompts keeps what was chosen.
+	questionDrafts []questionDraft
+	// questionTyping is set while the "type your own answer" row is being
+	// edited: the keyboard then belongs to that input.
+	questionTyping bool
 	// asksSeen is the last SessionNode.Asks the active session reported, so a
 	// new ask (or one settled elsewhere) triggers exactly one refetch.
 	asksSeen int
@@ -356,6 +367,13 @@ type App struct {
 	// write's stored content all collapse to their first line by default;
 	// clicking one (toolOutputClickTarget in mouse.go) flips its entry here.
 	expandedToolOutput map[string]bool
+	// expandAllToolOutput is the session-wide default ctrl+o flips; a block
+	// in expandedToolOutput is the exception to it (see toolOutputOpen).
+	expandAllToolOutput bool
+	// mono is set when the environment asked for no color (NO_COLOR): the
+	// frame is rewritten by monoFrame, dialogs sit on a cleared backdrop,
+	// and the terminal's default colors are left alone.
+	mono bool
 
 	// chatReasoningRows/chatToolOutputRows/chatTaskRows/chatWindowPad/
 	// chatWindowStart cache the layout viewChat() last computed, so
@@ -488,6 +506,7 @@ func New(ctx context.Context, c *client.Client, themeName string) *App {
 		themeStatePath:     ThemeStatePath(),
 		diffStatePath:      DiffStatePath(),
 		windowTitle:        "GoCode",
+		mono:               monochromeRequested(),
 		thinkingMode:       "hide",
 		expandedReasoning:  map[string]bool{},
 		expandedToolOutput: map[string]bool{},
@@ -1317,7 +1336,7 @@ func (a *App) update(msg tea.Msg) tea.Cmd {
 			if a.active.ParentID == "" {
 				cmds = append(cmds, a.loadActiveChildren(a.active.ID))
 			}
-			if a.sidebar {
+			if a.sidebarShown() {
 				cmds = append(cmds, a.loadSidebarTodos())
 			}
 		}
@@ -1350,6 +1369,15 @@ func (a *App) update(msg tea.Msg) tea.Cmd {
 		return nil
 	case sessionsMsg:
 		a.sessions = msg.sessions
+		// A list that lands while a dialog built from the previous one is
+		// still open replaces its rows: the sessions dialog opens from cache
+		// and refreshes behind, and a delete reloads the list it sits in.
+		if a.overlay != nil && a.overlay == a.sessionsShell {
+			a.overlay.SetAllItemsKeepIndex(a.sessionItems())
+		}
+		if a.overlay != nil && a.overlay == a.statsShell {
+			return a.loadAllStats()
+		}
 		return nil
 	case catalogMsg:
 		if msg.err != nil {
@@ -1489,8 +1517,12 @@ func (a *App) update(msg tea.Msg) tea.Cmd {
 		// The run status comes along on open so a session already mid-turn
 		// (a subagent, or one resumed after a restart) shows the spinner
 		// immediately, rather than waiting for whichever event happens next.
+		// The session list is reloaded too: a session created here is not in
+		// the list loaded at boot, and the palette, /sessions and /stats all
+		// read that list.
 		return tea.Batch(a.loadMessages(a.active.ID), a.loadSubagentSiblings(),
-			a.loadRunStatus(a.active.ID), a.loadQueue(a.active.ID), children)
+			a.loadRunStatus(a.active.ID), a.loadQueue(a.active.ID), children,
+			a.loadSessionsCmd())
 	case subagentSiblingsMsg:
 		if a.active != nil && a.active.ParentID == msg.parentID {
 			a.subagentSiblings = msg.siblings
@@ -1782,6 +1814,10 @@ func (a *App) update(msg tea.Msg) tea.Cmd {
 		if a.overlay != nil {
 			return a.pasteIntoOverlay(msg.Content)
 		}
+		// Same ownership rule for the question prompt's own text input.
+		if a.pasteIntoQuestion(msg.Content) {
+			return nil
+		}
 		// Gated on the prompt being mounted: an unmounted textarea has no
 		// paste target (upstream's pasteInputText runs inside the Prompt
 		// component's key handling).
@@ -1865,11 +1901,7 @@ func (a *App) handleKey(msg tea.KeyMsg) tea.Cmd {
 		case "e":
 			return a.exportToEditor()
 		case "b":
-			a.sidebar = !a.sidebar
-			if a.sidebar {
-				return a.loadSidebarTodos()
-			}
-			return nil
+			return a.toggleSidebar()
 		case "c":
 			return a.compactNow()
 		case "q":
@@ -2016,6 +2048,12 @@ func (a *App) handleKey(msg tea.KeyMsg) tea.Cmd {
 			return a.backgroundSubagents()
 		}
 	case "esc", "escape":
+		// The drawer is the innermost thing on screen while it is open, so
+		// esc closes it before it arms an interrupt (§12.3).
+		if a.view == viewChat && !a.wide() && a.sidebarShown() {
+			a.sidebarDrawer = false
+			return nil
+		}
 		if a.view == viewChat && a.busy && a.active != nil {
 			return a.armInterrupt()
 		}
@@ -2035,6 +2073,13 @@ func (a *App) handleKey(msg tea.KeyMsg) tea.Cmd {
 		return a.scrollMessages(1)
 	case "ctrl+alt+e":
 		return a.scrollMessages(-1)
+	case "ctrl+o":
+		// Expand or collapse every tool block's output — the keyboard
+		// equivalent of clicking a "(+N lines…)" row. Not upstream.
+		if a.view == viewChat {
+			a.toggleAllToolOutput()
+		}
+		return nil
 	case "ctrl+g":
 		// messages_first. `home` is the other binding upstream, but it is
 		// also input_buffer_home and the prompt holds focus here, so it stays
@@ -2324,113 +2369,6 @@ func (a *App) sendPermissionReply(request *client.PermissionRequest, answer, rea
 	}
 }
 
-// handleQuestionKey drives the question banner: left/right (or h/l) move
-// between options, space toggles one on a multi-select, enter confirms, and
-// escape rejects the whole request.
-//
-// Rejecting is not a cosmetic escape hatch — the tool that asked is parked on
-// a channel, so escape is the user's only way to release a turn they do not
-// want to answer.
-func (a *App) handleQuestionKey(msg tea.KeyMsg) tea.Cmd {
-	request := a.question
-	prompt := a.currentQuestion()
-	if prompt == nil {
-		return nil
-	}
-	count := len(prompt.Options)
-	switch msg.String() {
-	case "left", "h", "up", "shift+tab":
-		if count > 0 {
-			a.questionChoice = (a.questionChoice + count - 1) % count
-		}
-		return nil
-	case "right", "l", "down", "tab":
-		if count > 0 {
-			a.questionChoice = (a.questionChoice + 1) % count
-		}
-		return nil
-	case " ", "space":
-		if prompt.Multiple && count > 0 {
-			if a.questionPicked == nil {
-				a.questionPicked = map[int]bool{}
-			}
-			a.questionPicked[a.questionChoice] = !a.questionPicked[a.questionChoice]
-		}
-		return nil
-	case "esc", "escape":
-		a.clearQuestion()
-		c, requestID := a.client, request.ID
-		return func() tea.Msg {
-			if err := c.RejectQuestion(a.ctx, requestID); err != nil {
-				return statusMsg{text: "reject failed: " + err.Error()}
-			}
-			return nil
-		}
-	case "enter":
-		answer := a.selectedLabels(prompt)
-		if len(answer) == 0 {
-			// A multi-select with nothing ticked would send an empty answer
-			// the tool cannot act on; treat enter as selecting the highlighted
-			// option instead of replying with nothing.
-			if count == 0 {
-				return nil
-			}
-			answer = []string{prompt.Options[a.questionChoice].Label}
-		}
-		a.questionAnswers = append(a.questionAnswers, answer)
-		if a.questionIndex+1 < len(request.Questions) {
-			a.questionIndex++
-			a.questionChoice = 0
-			a.questionPicked = nil
-			return nil
-		}
-		answers := a.questionAnswers
-		a.clearQuestion()
-		c, requestID := a.client, request.ID
-		return func() tea.Msg {
-			if err := c.ReplyQuestion(a.ctx, requestID, answers); err != nil {
-				return statusMsg{text: "reply failed: " + err.Error()}
-			}
-			return nil
-		}
-	}
-	return nil
-}
-
-// currentQuestion is the prompt being answered, or nil when none is pending.
-func (a *App) currentQuestion() *client.QuestionPrompt {
-	if a.question == nil || a.questionIndex >= len(a.question.Questions) {
-		return nil
-	}
-	return &a.question.Questions[a.questionIndex]
-}
-
-// selectedLabels is the answer for the current prompt: the ticked options on a
-// multi-select, or the highlighted one otherwise.
-func (a *App) selectedLabels(prompt *client.QuestionPrompt) []string {
-	if !prompt.Multiple {
-		if a.questionChoice < len(prompt.Options) {
-			return []string{prompt.Options[a.questionChoice].Label}
-		}
-		return nil
-	}
-	var out []string
-	for i := range prompt.Options {
-		if a.questionPicked[i] {
-			out = append(out, prompt.Options[i].Label)
-		}
-	}
-	return out
-}
-
-func (a *App) clearQuestion() {
-	a.question = nil
-	a.questionIndex = 0
-	a.questionChoice = 0
-	a.questionPicked = nil
-	a.questionAnswers = nil
-}
-
 // applyQuestions adopts the pending ask for the active session, keeping the
 // in-progress selection when it is still the same request — a refetch on the
 // reconciliation tick must not reset a partly answered multi-question round.
@@ -2585,6 +2523,9 @@ func (a *App) View() string {
 	if a.selection.hasRange() {
 		content = a.applySelectionHighlight(content)
 	}
+	if a.mono {
+		content = a.monoFrame(content)
+	}
 	return content
 }
 
@@ -2672,6 +2613,12 @@ func (p program) View() tea.View {
 	// lipgloss.NoColor marks a theme (lucent-orng) that deliberately leaves
 	// background transparent to let the terminal's own color/wallpaper show
 	// through; forcing it here would paint over that on every such theme.
+	//
+	// Neither is set under NO_COLOR: they repaint the whole terminal in the
+	// theme's colors, which is the one thing that mode asks not to happen.
+	if p.app.mono {
+		return v
+	}
 	if _, transparent := p.app.theme.Background.(lipgloss.NoColor); !transparent {
 		v.BackgroundColor = p.app.theme.Background
 	}
