@@ -234,6 +234,9 @@ func (a *App) viewOverlay() string {
 }
 
 func (a *App) underlay() string {
+	if a.memEdit != nil {
+		return a.viewMemoryEditor()
+	}
 	if a.diff != nil {
 		return a.viewDiff()
 	}

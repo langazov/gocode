@@ -856,11 +856,21 @@ func (a *App) reasoningBody(body string, extraIndent int) string {
 // indent(3) + wrap width contentWidth()-4 = contentWidth()-1 — rather than
 // widening the markdown side to fill a wider box.
 func (a *App) assistantTextBlock(text string) string {
+	return a.assistantTextBlockAt(text, a.contentWidth())
+}
+
+// assistantTextBlockAt is assistantTextBlock for a column other than the
+// chat's: contentWidth is the column the block sits in, and the block reaches
+// contentWidth-1 exactly as it does in the timeline. The memory editor's
+// preview renders through it, so a memory is shown the way a session shows
+// markdown — same renderer, same indent, same wrap margin, same size cap —
+// rather than through a second path that could drift from this one.
+func (a *App) assistantTextBlockAt(text string, contentWidth int) string {
 	// Cap message content size to prevent rendering DoS.
 	if len(text) > MAX_MESSAGE_CONTENT_SIZE {
 		text = text[:MAX_MESSAGE_CONTENT_SIZE] + "\n\n[… message truncated at 1 MiB …]"
 	}
-	body := indent(a.renderMarkdown(text, a.contentWidth()-4), 3)
+	body := indent(a.renderMarkdown(text, contentWidth-4), 3)
 	return "\n" + body
 }
 

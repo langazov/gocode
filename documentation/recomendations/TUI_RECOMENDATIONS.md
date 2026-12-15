@@ -621,6 +621,78 @@ never touching the config file.
 
 ---
 
+### 6.6 Memory editor
+
+Opened from the `/memory` manager's **new** and **edit** actions
+(`memedit.go`). It is a **route**, like the diff viewer — it replaces the
+screen and owns its key table — because a memory is markdown that can run to
+a checklist or a set of rules, and the one-line input dialog could neither
+type a second line nor show an existing one unflattened.
+
+```
+ Edit memory · this project            ● modified  Ln 6, Col 17 · 19 words · 92 chars
+ ────────────────────────────────────────────────────────────────────────────────────
+   1 ## Deploy rules                      │ ## Deploy rules
+   2                                      │ Never push to main. Run make check first.
+   3 Never push to main. Run `make ch…    │
+   4                                      │ • open a PR
+   5 - open a PR                          │ • ask for review
+   6 - ask for review                     │
+ ────────────────────────────────────────────────────────────────────────────────────
+ ctrl+s save  esc close  ctrl+o actions  ctrl+p preview  ctrl+g scope  ctrl+b bold
+```
+
+| Row | Content |
+|---|---|
+| Header | `New memory` / `Edit memory` bold, `· <scope>` (and `· pinned`, `· muted`) muted; right-aligned `● modified` in `Warning` when dirty, then `Ln, Col · words · chars` muted |
+| Rule | `─` in `Border` |
+| Body | `height − 4` rows: the editor, the preview, or both |
+| Rule | |
+| Hints | Live keys, dropped from the end to fit; replaced by a status line (muted, or `Error` for a failure) or the discard prompt |
+
+- **Editor pane.** A `textarea` with line numbers. Rows are restyled as
+  markdown *source* (`memedit_highlight.go`): headings `Primary` bold, list
+  and task markers `Primary`, inline and fenced code `Success`, links `Accent`
+  underlined, bold bold, quotes and rules muted. The line under the cursor and
+  any frame with a selection are left exactly as the textarea drew them.
+- **Preview pane.** It is the session's own text block:
+  `assistantTextBlockAt`, the function the timeline renders an assistant
+  message with, called for the pane's column — same renderer, same indent,
+  same wrap margin, same size cap. Never give the preview a markdown path of
+  its own; the point is that it cannot drift from what a session shows. The
+  rendered rows are cached on (text, width, `renderEpoch`), since `View` runs
+  every frame and the timeline's rule against a markdown pass per frame
+  (§16) applies here too. At `width ≥ 100` it sits beside the
+  editor and follows the cursor proportionally; `ctrl+p` hides it. Below
+  that the two alternate: `ctrl+p` switches between editing and reading, the
+  editor **always opens editing**, and keys while reading scroll rather than
+  edit text that is not on screen.
+- **Lists continue.** `enter` at the end of a list, task, numbered or quote
+  line starts the next item (numbers increment, tasks start unticked);
+  `enter` on an empty item removes the marker and ends the list. `tab` /
+  `shift+tab` nest and un-nest by two spaces.
+- **Formatting** is `ctrl+b` bold, `alt+i` italic, `alt+e` code, `alt+k` link,
+  `alt+1`–`alt+3` heading, `alt+t` task (again to tick it). A selection is
+  wrapped; with none the markers are inserted with the cursor between them.
+  Line formats toggle, and switching format replaces the marker.
+- **`ctrl+o` lists every action by name** (text, line, insert, memory), with
+  its key in the row's footer. It is the reliable route: `alt` does not reach
+  the program in every terminal, and nothing here has to be memorized.
+- **Undo** is `ctrl+z`, redo `ctrl+y`. A run of typed characters is one step;
+  each formatting action, paste or deletion is one step.
+- **Saving.** `ctrl+s` saves and returns to the manager. A failed save keeps
+  the editor open with the text intact and says why in the hint row. `ctrl+g`
+  switches project/global; it applies when saved.
+- **Leaving.** `esc` closes; on a modified buffer the first `esc` only arms
+  the discard (`Unsaved changes. esc discard them  ctrl+s save`) and any other
+  key disarms it. `ctrl+c` is `esc` here, not quit.
+- **`$EDITOR`** (from the actions list) hands the buffer to `$VISUAL` /
+  `$EDITOR` and takes back what was written, as one undo step.
+- In the manager a multi-line memory's row is its **first line** without its
+  heading or list marker, plus `(+N lines)` (`memoryTitle`).
+
+---
+
 ## 7. The timeline: message block specs
 
 Blocks are separated by exactly one blank line. The timeline opens with one
@@ -1708,6 +1780,7 @@ Each of these has actually shipped and been fixed. Do not reintroduce them.
 | `surface.go` | `paintFrame`: every cell's colors made explicit; the terminal's defaults left alone (§17) |
 | `mono.go` | `monoFrame`: the `NO_COLOR` rewrite (§17) |
 | `question.go` | The question prompt (§8.4) |
+| `memedit.go`, `memedit_format.go`, `memedit_highlight.go` | The memory editor (§6.6): the route, its markdown text operations, its source highlighting |
 | `promptsize.go` | Prompt growth and clamping |
 | `styles.go` | Semantic style set derived from the theme |
 | `components.go` | Reusable panel/button/hint/row style builders |

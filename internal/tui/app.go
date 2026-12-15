@@ -283,6 +283,9 @@ type App struct {
 	// memoryList is the cached memory list backing the /memory manager, on the
 	// same pattern: the dialog opens from the cache and a refresh lands
 	// through memoryListMsg.
+	// memEdit is the full-screen markdown editor for one memory, nil while
+	// closed (memedit.go).
+	memEdit          *memoryEditor
 	memoryList       []client.Memory
 	memoryListLoaded bool
 	memoryListErr    string
@@ -1730,6 +1733,10 @@ func (a *App) update(msg tea.Msg) tea.Cmd {
 			a.restoreOverlaySelection(filter, selected)
 		}
 		return nil
+	case memoryEditorDoneMsg:
+		return a.handleMemoryEditorDone(msg)
+	case memoryEditorExternalMsg:
+		return a.handleMemoryEditorExternal(msg)
 	case memoryListMsg:
 		if msg.err != nil {
 			a.memoryListErr = msg.err.Error()
@@ -1814,6 +1821,11 @@ func (a *App) update(msg tea.Msg) tea.Cmd {
 		if a.overlay != nil {
 			return a.pasteIntoOverlay(msg.Content)
 		}
+		// The memory editor is a text surface of its own.
+		if a.memEdit != nil {
+			a.pasteIntoMemoryEditor(msg.Content)
+			return nil
+		}
 		// Same ownership rule for the question prompt's own text input.
 		if a.pasteIntoQuestion(msg.Content) {
 			return nil
@@ -1862,6 +1874,11 @@ func (a *App) handleKey(msg tea.KeyMsg) tea.Cmd {
 	// route and none of the global chords below apply inside it.
 	if a.diff != nil {
 		return a.handleDiffKey(msg)
+	}
+	// So does the memory editor, for the same reason: every key is text or
+	// one of its own commands.
+	if a.memEdit != nil {
+		return a.handleMemoryEditorKey(msg)
 	}
 	switch msg.String() {
 	case "ctrl+c", "ctrl+d":
