@@ -103,6 +103,12 @@ func (a *App) handleWheel(msg tea.Mouse) tea.Cmd {
 	if a.diff != nil {
 		return a.diffMouseWheel(up)
 	}
+	// The memory editor scrolls by moving its cursor (or the preview, when
+	// that is the only pane).
+	if a.memEdit != nil {
+		a.memoryEditorWheel(up)
+		return nil
+	}
 	if a.view != viewChat {
 		return nil
 	}
@@ -166,6 +172,9 @@ func (a *App) handleMouseRelease(msg tea.Mouse) tea.Cmd {
 	// jump. Hit spans were recorded by the render pass that drew them.
 	if a.diff != nil {
 		return a.diffMouseClick(msg.X, msg.Y)
+	}
+	if a.memEdit != nil {
+		return nil
 	}
 	return a.handleClick(msg.X, msg.Y)
 }
@@ -283,6 +292,10 @@ func (a *App) overlayMouseTarget(row, col int) dialog.Target {
 func (a *App) currentFrame() string {
 	if a.overlay != nil {
 		return a.viewOverlay()
+	}
+	if a.memEdit != nil {
+		// A route, like the diff viewer below.
+		return a.compositeToast(a.viewMemoryEditor())
 	}
 	if a.diff != nil {
 		// The diff viewer is a route, not a dialog: it replaces the base

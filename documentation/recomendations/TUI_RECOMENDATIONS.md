@@ -55,8 +55,9 @@ App.View()      ──▶ currentFrame() ──▶ one string
                      ├─ viewHome() | viewChat()      (route)
                      ├─ compositeToast(base)         (toast splice)
                      ├─ viewOverlay()                (canvas composite: dim + dialog layer)
-                     └─ applySelectionHighlight()    (drag selection)
-program.View()  ──▶ tea.View{AltScreen, MouseModeAllMotion, BackgroundColor…}
+                     ├─ applySelectionHighlight()    (drag selection)
+                     └─ paintFrame() | monoFrame()   (every cell colored; or NO_COLOR)
+program.View()  ──▶ tea.View{AltScreen, MouseModeAllMotion}
 ```
 
 ### Rules that follow from this
@@ -226,9 +227,11 @@ cells.
 - Every theme reassignment goes through `a.setTheme(t)`, never a bare
   `a.theme = t`. Derived state (the textarea's baked-in `Styles`) is re-synced
   there; a bare assignment leaves the prompt box rendering the old palette.
-- `program.View()` sets terminal default fg/bg via OSC so cells no component
-  touches still match the theme — **except** when `Background` is
-  `lipgloss.NoColor` (a deliberately transparent theme). Preserve that check.
+- `paintFrame()` gives every cell of the finished frame the theme's
+  `Background` and `Text`, so cells no component touches still match the
+  theme — **except** when `Background` is `lipgloss.NoColor` (a deliberately
+  transparent theme). Preserve that check. The terminal's own default colors
+  are never set (§17).
 - New themes are JSON assets, not Go code.
 
 ---
@@ -244,7 +247,7 @@ All dimensions in cells. `a.width`/`a.height` are the terminal size.
 | Screen side margin | `1` each side | `frame()` prefixes/suffixes a space; it does **not** use `Padding()` (measuring every line of a ~90 KB frame is a third of the render budget). |
 | Vertical crop | `a.height` | `frame()` truncates extra lines. |
 | Sidebar width | `42` | Reserved whenever the sidebar is visible and a session is open, docked or not. |
-| Wide breakpoint | `a.width > 120` | Above: sidebar docks as a column. At or below: sidebar overlays as a right drawer. |
+| Wide breakpoint | `a.width > 120` | Above: sidebar docks as a column. At or below: sidebar is a right drawer, closed by default, that overlays the chat without reserving columns. |
 | `chatWidth()` | `width − sidebarWidth − 4`, min 20 | |
 | `contentWidth()` | `chatWidth()`, min 20 | The message column width. |
 | `sessionPromptBoxWidth()` | `chatWidth() − 2` | +1 border ⇒ total `chatWidth()−1`. |
@@ -444,7 +447,7 @@ pinned to the bottom.
 │  ┃                                                           │ Plugins                │
 │  ┃  $ go test ./internal/session/                            │ • rag  native · ready  │
 │  ┃                                                           │                        │
-│  ┃  ok  internal/session  1.4s (+18 lines — click to expand) │ Todo                   │
+│  ┃  ok  internal/session  1.4s (+18 lines — ctrl+o expands) │ Todo                   │
 │                                                              │ [✓] Read the runner    │
 │     ▣  Build · claude-sonnet-4-5 · 12s                       │ [•] Extract the loop   │
 │                                                              │                        │
@@ -477,9 +480,15 @@ Every one of items 3–7 is passed through `indentBlock()` (one extra column of
 
 ### 6.3 Session view — narrow (`width ≤ 120`)
 
-The sidebar still reserves its 42 columns in `chatWidth()`, but renders as a
-**right-aligned full-height drawer spliced over** the chat via
-`compositeSidebarOverlay()`. The chat underneath is not dimmed (a known
+The sidebar is a **right-aligned full-height drawer spliced over** the chat via
+`compositeSidebarOverlay()`. The drawer **starts closed and reserves no columns**
+in `chatWidth()`: `ctrl+x b` opens it over the chat and `esc` (or `ctrl+x b`
+again) closes it. This is a deliberate divergence from the TypeScript original,
+whose drawer is open by default and keeps its 42 columns reserved — on an
+80-column terminal that left the chat about 35 columns, and at 40 columns no
+visible prompt. The drawer's open state (`sidebarDrawer`) is separate from the
+docked column's (`sidebar`), so closing one does not hide the other after a
+resize; `sidebarShown()` is the one question every caller asks. The chat underneath is not dimmed (a known
 divergence — dimming it would require running the whole chat render through
 `compositeDialog`'s dim pass, which the dialog layer already pays for and this one should not).
 
@@ -612,6 +621,78 @@ never touching the config file.
 
 ---
 
+### 6.6 Memory editor
+
+Opened from the `/memory` manager's **new** and **edit** actions
+(`memedit.go`). It is a **route**, like the diff viewer — it replaces the
+screen and owns its key table — because a memory is markdown that can run to
+a checklist or a set of rules, and the one-line input dialog could neither
+type a second line nor show an existing one unflattened.
+
+```
+ Edit memory · this project            ● modified  Ln 6, Col 17 · 19 words · 92 chars
+ ────────────────────────────────────────────────────────────────────────────────────
+   1 ## Deploy rules                      │ ## Deploy rules
+   2                                      │ Never push to main. Run make check first.
+   3 Never push to main. Run `make ch…    │
+   4                                      │ • open a PR
+   5 - open a PR                          │ • ask for review
+   6 - ask for review                     │
+ ────────────────────────────────────────────────────────────────────────────────────
+ ctrl+s save  esc close  ctrl+o actions  ctrl+p preview  ctrl+g scope  ctrl+b bold
+```
+
+| Row | Content |
+|---|---|
+| Header | `New memory` / `Edit memory` bold, `· <scope>` (and `· pinned`, `· muted`) muted; right-aligned `● modified` in `Warning` when dirty, then `Ln, Col · words · chars` muted |
+| Rule | `─` in `Border` |
+| Body | `height − 4` rows: the editor, the preview, or both |
+| Rule | |
+| Hints | Live keys, dropped from the end to fit; replaced by a status line (muted, or `Error` for a failure) or the discard prompt |
+
+- **Editor pane.** A `textarea` with line numbers. Rows are restyled as
+  markdown *source* (`memedit_highlight.go`): headings `Primary` bold, list
+  and task markers `Primary`, inline and fenced code `Success`, links `Accent`
+  underlined, bold bold, quotes and rules muted. The line under the cursor and
+  any frame with a selection are left exactly as the textarea drew them.
+- **Preview pane.** It is the session's own text block:
+  `assistantTextBlockAt`, the function the timeline renders an assistant
+  message with, called for the pane's column — same renderer, same indent,
+  same wrap margin, same size cap. Never give the preview a markdown path of
+  its own; the point is that it cannot drift from what a session shows. The
+  rendered rows are cached on (text, width, `renderEpoch`), since `View` runs
+  every frame and the timeline's rule against a markdown pass per frame
+  (§16) applies here too. At `width ≥ 100` it sits beside the
+  editor and follows the cursor proportionally; `ctrl+p` hides it. Below
+  that the two alternate: `ctrl+p` switches between editing and reading, the
+  editor **always opens editing**, and keys while reading scroll rather than
+  edit text that is not on screen.
+- **Lists continue.** `enter` at the end of a list, task, numbered or quote
+  line starts the next item (numbers increment, tasks start unticked);
+  `enter` on an empty item removes the marker and ends the list. `tab` /
+  `shift+tab` nest and un-nest by two spaces.
+- **Formatting** is `ctrl+b` bold, `alt+i` italic, `alt+e` code, `alt+k` link,
+  `alt+1`–`alt+3` heading, `alt+t` task (again to tick it). A selection is
+  wrapped; with none the markers are inserted with the cursor between them.
+  Line formats toggle, and switching format replaces the marker.
+- **`ctrl+o` lists every action by name** (text, line, insert, memory), with
+  its key in the row's footer. It is the reliable route: `alt` does not reach
+  the program in every terminal, and nothing here has to be memorized.
+- **Undo** is `ctrl+z`, redo `ctrl+y`. A run of typed characters is one step;
+  each formatting action, paste or deletion is one step.
+- **Saving.** `ctrl+s` saves and returns to the manager. A failed save keeps
+  the editor open with the text intact and says why in the hint row. `ctrl+g`
+  switches project/global; it applies when saved.
+- **Leaving.** `esc` closes; on a modified buffer the first `esc` only arms
+  the discard (`Unsaved changes. esc discard them  ctrl+s save`) and any other
+  key disarms it. `ctrl+c` is `esc` here, not quit.
+- **`$EDITOR`** (from the actions list) hands the buffer to `$VISUAL` /
+  `$EDITOR` and takes back what was written, as one undo step.
+- In the manager a multi-line memory's row is its **first line** without its
+  heading or list marker, plus `(+N lines)` (`memoryTitle`).
+
+---
+
 ## 7. The timeline: message block specs
 
 Blocks are separated by exactly one blank line. The timeline opens with one
@@ -727,13 +808,18 @@ background so only the corner shape shows):
 ┃
 ┃  $ go test ./internal/session/
 ┃
-┃  ok  internal/session  1.412s (+18 lines — click to expand)
+┃  ok  internal/session  1.412s (+18 lines — ctrl+o expands)
 ┃
 ```
 
-- Collapsed: first body line + `(+N lines — click to expand)` hint, the hint's
+- Collapsed: first body line + `(+N lines — ctrl+o expands)` hint, the hint's
   width **reserved out of the first line's budget** so it never wraps onto a row
-  outside the click target.
+  outside the click target. The hint names the key, not the mouse: a click on
+  the row still toggles that one block, but output must never be reachable by
+  mouse alone.
+- `ctrl+o` (palette: *Expand / Collapse tool output*, `/expand`) flips every
+  block at once. A clicked block is an exception to that session-wide state
+  (`toolOutputOpen`), and the key clears the exceptions.
 - Expanded: full body, and **every row of the block** becomes a collapse target.
 - Body renderers: `wrappedBody` for shell output, `codeBody(path)` (chroma) for
   files, `markdownBody` for `.md`.
@@ -848,14 +934,58 @@ gone.
   `… N more lines` tail. The buttons must never be croppable.
 - Narrow terminals stack the hints under the buttons instead of overflowing.
 
-### 8.4 Question banner
+### 8.4 Question prompt
 
-Same slot and shape, keyed on **`Primary`** rather than `Warning` — a question is
-a choice, not a risk. Adds `○`/`●` marks for multi-select, a `(n/N)` progress
-suffix in the header when a request carries several questions, the wrapped
-question body, and the **highlighted option's description** below it.
+Same slot and chrome as the permission banner, keyed on **`Primary`** rather
+than `Warning` — a question is a choice, not a risk. It is **not** the same
+shape: a permission has three fixed two-word answers and takes a button row; a
+question has as many options as the model wrote, each with a description that
+is the reason to pick it, so it is a **vertical list** (`question.go`).
 
-Hints: `⇆ select` · `space toggle` (multi only) · `enter confirm` · `esc skip`.
+```
+┃ ? ✓ Database   Features   Migrations
+┃
+┃ Which optional features do you want enabled?
+┃
+┃   1. ● Metrics
+┃        Prometheus endpoint on /metrics.
+┃ ❯ 2. ○ Tracing
+┃        OpenTelemetry spans exported over OTLP.
+┃   3. ○ Type your own answer
+┃
+  enter next  ↑↓ choose  space tick  1-3 pick  ←→ question  esc dismiss
+```
+
+- **Header.** One question shows its header in bold. Several show every header
+  as a strip: the current one `Primary` bold underlined, settled ones prefixed
+  `✓`, the rest muted. A strip wider than the column falls back to
+  `<header>  n of N`.
+- **The question is `Text`**, not muted — it is the content. Muted is for the
+  descriptions.
+- **Every option shows its description.** The focused option's wraps in full;
+  the others get one truncated line. Showing only the focused description
+  (the old button row) made comparing two options a matter of arrowing back
+  and forth.
+- **Rows are numbered**, and `1`–`9` pick: a single-select is answered
+  outright, a multi-select row is ticked. Multi-select rows carry `○`/`●`.
+- **The last row is always `Type your own answer`.** The question tool's
+  description promises the model that option; without the row the promise
+  was false. `enter` (or its number) opens an inline input on that row; `esc`
+  there returns to the list and keeps the text. On a multi-select the typed
+  answer is one more ticked row.
+- **Several questions are navigable**: `←`/`→` move between them, answers are
+  kept, `enter` goes to the next unanswered one and replies once all are
+  settled. With a single question `←`/`→` move between options, as they did
+  when the options were a row.
+- **Height.** The body is clamped to `questionBudget()`. What gives way, in
+  order: the unfocused descriptions, all but one line of the focused one,
+  options far from the cursor (`↑ N more` / `↓ N more`), all but the first
+  lines of the question, the focused description. The header, the hint bar
+  and the row under the cursor never do.
+- **Hints** name only live keys and drop from the end (never `esc dismiss`)
+  until the row fits: `enter confirm|next|send answers` · `↑↓ choose` ·
+  `space tick` (multi) · `1-N pick` · `←→ question` (several) · `esc dismiss`;
+  while typing, `enter use answer` · `esc back to options`.
 
 **Rule:** permission and question share one slot and never stack — a permission
 is asked before its tool runs, so answering it is what lets a question happen.
@@ -1139,6 +1269,15 @@ they must not drift apart again.
 - The three empty reasons (nothing yet / still loading / the server reported
   nothing) get three different messages, in the list dialog's `emptyView`
   colors — and only the third is red (§9.5).
+- **Help is the keyboard sheet.** `/help` lists every binding the chat view
+  answers (`helpLines()`), grouped by where it applies; keep it in step with
+  §12.2. A row beginning `# ` is a section heading. It is not a pointer to the
+  palette: the palette lists actions, not the scroll, edit and interrupt keys.
+- **A panel built from a cached list refreshes when the list lands.** The
+  sessions dialog and the stats panel open from `a.sessions` and reload it
+  behind them; the `sessionsMsg` handler replaces the open dialog's rows. The
+  list is also reloaded whenever a session is opened, so one created in this
+  run is not missing until a restart.
 - **No button that is not wired.** The help panel carried a right-aligned
   `ok` for a while that was never in the hit map: a button that could not be
   clicked. The footer names the key instead.
@@ -1222,7 +1361,7 @@ Reuse these; do not re-implement them.
 | **Scanner spinner** | `a.scannerSpinner(fg, bg)` | 8 cells, 40 ms, `Primary` (or `Warning` when waiting on the network) |
 | **Link** | `renderLink(href, text, style)` | OSC 8 hyperlink; must also record a `linkHit` for the click |
 | **Scroll indicator** | inline | `↑ N more lines (pagedown to return)`, muted, costs one budget row |
-| **Collapse hint** | `collapsibleBlock` | `(+N lines — click to expand)`, muted, width reserved from the summary row |
+| **Collapse hint** | `collapsibleBlock` | `(+N lines — ctrl+o expands)`, muted, width reserved from the summary row |
 | **Task row** | `taskRow` + `chatTaskRows` | Label + `↳` sub-lines from the linked child; every line of the block is a click target opening the child session |
 
 **Rule for any new control:** it must (a) take its colors from theme tokens,
@@ -1241,6 +1380,11 @@ edge, same width, at most **10 rows**, with a `┃` left border in `Border` and
 the `BackgroundMenu` surface. It has **no title, no filter field and no footer**
 — what you type keeps going into the prompt and the list narrows against the
 text after the trigger.
+
+Matches are **ranked**, keeping the list's own order within a rank: the name
+starts with the query, the name contains it, only the description contains it.
+`enter` takes the first row, so an unranked list ran the wrong command — `/mod`
+listed a command whose description mentions models above `/models`.
 
 ```
 ┃  /models      Switch model
@@ -1319,6 +1463,7 @@ own command table, and none of the global chords apply.)
 | `ctrl+alt+u`/`d` | Half page |
 | `ctrl+alt+y`/`e` | One line |
 | `ctrl+g` / `ctrl+alt+g` | First / last message |
+| `ctrl+o` | Expand / collapse every tool block's output (not upstream) |
 | `ctrl+v` | Paste (for terminals that do not send bracketed paste) |
 | `up`/`down` | Two-stage history recall at the input boundary |
 
@@ -1337,8 +1482,8 @@ since a newline in a composited row tears it.
 ### 12.3 `esc` semantics
 
 `esc` always means "back out of the innermost thing", in this order: clear
-selection → close dialog (running `onCancel`) → skip question → arm/confirm
-interrupt → nothing. It must **never** quit the app and never discard prompt
+selection → close dialog (running `onCancel`) → skip question → close the
+sidebar drawer → arm/confirm interrupt → nothing. It must **never** quit the app and never discard prompt
 text.
 
 ### 12.4 Destructive actions
@@ -1381,7 +1526,7 @@ if they were produced by the same pass.
 
 | Width | Effect |
 |---|---|
-| `> 120` | Sidebar docks as a column (below: drawer overlay) |
+| `> 120` | Sidebar docks as a column (below: a drawer, closed until `ctrl+x b`) |
 | `≥ 150` | Unlimited context hints |
 | `≥ 120` | Model name segment in the footer; 2 context hints |
 | `≥ 80` | "Compact" — usage meter and throughput shown; 1 context hint |
@@ -1445,9 +1590,27 @@ Never animate anything that is not communicating progress. All alphas go through
 ## 17. Terminal compatibility and accessibility
 
 - **Never color-only.** Every state has a glyph or word alongside its color.
-- **Never assume a background.** Cells no component paints inherit the
-  terminal's defaults; `program.View()` sets those via OSC 10/11, and themes
-  that deliberately opt out (`lipgloss.NoColor`) must be left transparent.
+- **Never assume a background, and never change the terminal's.** No
+  component fills the screen, so a frame has cells nothing painted: gaps
+  between blocks, whatever follows a span's reset. `paintFrame` (`surface.go`)
+  closes them in one pass over the finished frame — a reset is followed by
+  the base colors, SGR 39/49 become the base colors, every line is padded to
+  the full width and the frame to the full height. Themes that deliberately
+  opt out (`lipgloss.NoColor`) are left transparent.
+  The earlier approach, setting the terminal's defaults with OSC 10/11
+  (`tea.View.BackgroundColor`), is **not to be reintroduced**: Apple Terminal
+  and the Linux console ignore it (the profile's background showed between
+  the theme's panels); where it works it replaces the user's background,
+  transparency included; tmux applies it to the pane; and it stays that way
+  if the reset (OSC 110/111) is unsupported, dropped, or never sent because
+  the process was killed.
+- **Colors are written as truecolor and downsampled by the renderer** to the
+  terminal's profile (256 or 16 colors). Do not branch on the profile, and do
+  not emit basic-palette colors (SGR 30–37/40–47) for anything that must
+  match a theme surface: those are the *user's* palette, and "black" there is
+  frequently not black. Check a change at 256 colors (`COLORTERM=` unset,
+  `TERM=xterm-256color` — Apple Terminal, most tmux and ssh sessions), not
+  only in a truecolor terminal.
 - **No emoji, no astral-plane glyphs, no zero-width joiners.** Width is
   unreliable. Stick to §5.
 - **Measure with `lipgloss.Width`**, never `len()` — except where a *content*
@@ -1455,8 +1618,15 @@ Never animate anything that is not communicating progress. All alphas go through
 - **Slice with `sliceCells`**, never byte offsets, or ANSI sequences corrupt.
 - **Background goroutines must never write to stderr** while the TUI owns the
   alternate screen; use `global.LogBackground()`.
-- Light and dark themes must both be checked — a light theme over a terminal
-  still defaulting to black is how the OSC default-color bug was found.
+- **`NO_COLOR` is a supported mode, not an accident of the renderer.** With it
+  set, `monoFrame` rewrites the finished frame: an accent background (every
+  selection in the interface) becomes reverse video, the muted foreground
+  becomes faint, and all color is removed. Dialogs are composited over a
+  cleared screen (`blankBackdrop`) because a panel's edge is its background,
+  the narrow sidebar drawer gets a `│` rule, and nothing is painted. A new selection style needs no special case as long as its
+  fill is one of the theme's accent tokens.
+- Light and dark themes must both be checked, each over a terminal whose own
+  background is the opposite — that pairing is what shows an unpainted cell.
 
 ---
 
@@ -1607,6 +1777,10 @@ Each of these has actually shipped and been fixed. Do not reintroduce them.
 | `composite.go` | Modal backdrop: Canvas + Compositor cell dimming |
 | `mouse.go` | Wheel, click routing, drag selection |
 | `link.go` | OSC 8 hyperlinks and hit spans |
+| `surface.go` | `paintFrame`: every cell's colors made explicit; the terminal's defaults left alone (§17) |
+| `mono.go` | `monoFrame`: the `NO_COLOR` rewrite (§17) |
+| `question.go` | The question prompt (§8.4) |
+| `memedit.go`, `memedit_format.go`, `memedit_highlight.go` | The memory editor (§6.6): the route, its markdown text operations, its source highlighting |
 | `promptsize.go` | Prompt growth and clamping |
 | `styles.go` | Semantic style set derived from the theme |
 | `components.go` | Reusable panel/button/hint/row style builders |

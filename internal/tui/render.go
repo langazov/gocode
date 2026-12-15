@@ -856,11 +856,21 @@ func (a *App) reasoningBody(body string, extraIndent int) string {
 // indent(3) + wrap width contentWidth()-4 = contentWidth()-1 — rather than
 // widening the markdown side to fill a wider box.
 func (a *App) assistantTextBlock(text string) string {
+	return a.assistantTextBlockAt(text, a.contentWidth())
+}
+
+// assistantTextBlockAt is assistantTextBlock for a column other than the
+// chat's: contentWidth is the column the block sits in, and the block reaches
+// contentWidth-1 exactly as it does in the timeline. The memory editor's
+// preview renders through it, so a memory is shown the way a session shows
+// markdown — same renderer, same indent, same wrap margin, same size cap —
+// rather than through a second path that could drift from this one.
+func (a *App) assistantTextBlockAt(text string, contentWidth int) string {
 	// Cap message content size to prevent rendering DoS.
 	if len(text) > MAX_MESSAGE_CONTENT_SIZE {
 		text = text[:MAX_MESSAGE_CONTENT_SIZE] + "\n\n[… message truncated at 1 MiB …]"
 	}
-	body := indent(a.renderMarkdown(text, a.contentWidth()-4), 3)
+	body := indent(a.renderMarkdown(text, contentWidth-4), 3)
 	return "\n" + body
 }
 
@@ -1300,6 +1310,24 @@ func (a *App) bashBlock(id string, state *toolState) (string, *toolOutputHeaderR
 	return a.collapsibleBlock(id, head, body, innerWidth, a.wrappedBody, state)
 }
 
+// toolOutputOpen reports whether a tool block's body is shown in full. The
+// per-block click toggle is an exception to the session-wide state ctrl+o
+// flips (see toggleAllToolOutput), so the two compose: with everything
+// expanded, a click collapses just that block.
+func (a *App) toolOutputOpen(id string) bool {
+	return a.expandedToolOutput[id] != a.expandAllToolOutput
+}
+
+// toggleAllToolOutput expands every collapsed tool block, or collapses them
+// all again. It is the keyboard route to output that was otherwise reachable
+// only by clicking its "(+N lines…)" row. Per-block exceptions are dropped so
+// the key always lands on a uniform state.
+func (a *App) toggleAllToolOutput() {
+	a.expandAllToolOutput = !a.expandAllToolOutput
+	a.expandedToolOutput = map[string]bool{}
+	a.invalidateRenderCache()
+}
+
 // collapsibleBlock is the shared body of every BlockTool that pairs a fixed
 // head line with content long enough to be worth hiding: bash's command and
 // its stdout, read's path and the file it returned, write's path and the
@@ -1328,7 +1356,7 @@ func (a *App) collapsibleBlock(id, head, body string, innerWidth int, render bod
 	if body != "" {
 		bodyLines := strings.Split(body, "\n")
 		switch {
-		case a.expandedToolOutput[id] && len(bodyLines) > 1:
+		case a.toolOutputOpen(id) && len(bodyLines) > 1:
 			lines = append(lines, "", strings.Join(render(body, innerWidth), "\n"))
 			expandedBlock = true
 		case len(bodyLines) == 1:
@@ -1348,7 +1376,7 @@ func (a *App) collapsibleBlock(id, head, body string, innerWidth int, render bod
 			// part that matters) to at most a third of the row, and is
 			// dropped entirely on a terminal too narrow to show any of it.
 			hintBudget := max(min(innerWidth, innerWidth/3), 3)
-			hint := fmt.Sprintf(" (+%d lines — click to expand)", len(bodyLines)-1)
+			hint := fmt.Sprintf(" (+%d lines — ctrl+o expands)", len(bodyLines)-1)
 			hint = truncateRunes(hint, hintBudget)
 			summaryWidth := innerWidth
 			if hint != "" {

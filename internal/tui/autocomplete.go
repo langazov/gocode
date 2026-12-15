@@ -110,20 +110,32 @@ func (s *autocompleteState) move(delta int) {
 // Matching is on the display text and the description, which is what the
 // original does for "/" (it adds `description` to the fuzzy keys only for
 // slash commands, since for "@" it surfaced unrelated files).
+//
+// Matches are ranked, best first, keeping the list's own order within a
+// rank: the name starts with the query, the name contains it, only the
+// description contains it. Unranked, "/mod" listed /configure-gocode (whose
+// description mentions models) above /models, and enter ran the wrong
+// command.
 func (s *autocompleteState) filter(query string) {
 	query = strings.ToLower(strings.TrimSpace(query))
 	if query == "" {
 		s.items = s.all
 	} else {
-		out := make([]autocompleteItem, 0, len(s.all))
+		var ranked [3][]autocompleteItem
 		for _, item := range s.all {
-			haystack := strings.ToLower(item.display)
-			if s.kind == autocompleteSlash {
-				haystack += " " + strings.ToLower(item.description)
+			name := strings.ToLower(item.display)
+			switch {
+			case strings.HasPrefix(strings.TrimLeft(name, "/@"), query):
+				ranked[0] = append(ranked[0], item)
+			case strings.Contains(name, query):
+				ranked[1] = append(ranked[1], item)
+			case s.kind == autocompleteSlash && strings.Contains(strings.ToLower(item.description), query):
+				ranked[2] = append(ranked[2], item)
 			}
-			if strings.Contains(haystack, query) {
-				out = append(out, item)
-			}
+		}
+		out := make([]autocompleteItem, 0, len(ranked[0])+len(ranked[1])+len(ranked[2]))
+		for _, rank := range ranked {
+			out = append(out, rank...)
 		}
 		s.items = out
 	}

@@ -75,7 +75,7 @@ func (a *App) memoryItems(memories []client.Memory) []overlayItem {
 			category = "Global"
 		}
 		items = append(items, overlayItem{
-			Label:    strings.Join(strings.Fields(item.Content), " "),
+			Label:    memoryTitle(item.Content),
 			Hint:     memoryHint(item),
 			Value:    item.ID,
 			Category: category,
@@ -83,6 +83,28 @@ func (a *App) memoryItems(memories []client.Memory) []overlayItem {
 		})
 	}
 	return items
+}
+
+// memoryTitle is a memory's row in the manager. A one-line memory is its own
+// title. A longer one — a checklist, a set of rules — is titled by its first
+// line, without the heading or list marker it may start with, plus how much
+// more there is; flattening the whole text onto the row produced a line of
+// markdown syntax that was cut off before it said anything.
+func memoryTitle(content string) string {
+	var lines []string
+	for _, line := range strings.Split(content, "\n") {
+		if strings.TrimSpace(line) != "" {
+			lines = append(lines, line)
+		}
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	if len(lines) == 1 {
+		return strings.Join(strings.Fields(lines[0]), " ")
+	}
+	_, title := stripBlockPrefix(lines[0])
+	return strings.Join(strings.Fields(title), " ") + "  (+" + plural(len(lines)-1, "line") + ")"
 }
 
 // scopeGlobal mirrors memory.ScopeGlobal. It is duplicated rather than
@@ -129,16 +151,9 @@ func (a *App) memoryByID(id string) (client.Memory, bool) {
 // one a deliberate second step, is the same trade the tool and the HTTP routes
 // make.
 func (a *App) newMemoryAction(overlayItem) tea.Cmd {
-	// openInput closes the manager before running this callback, so the
-	// refresh has to put it back — otherwise saving a memory makes the list
-	// the user was working in disappear.
-	a.openInput("New Memory", "", "What should be remembered?", func(value string) tea.Msg {
-		saved, err := a.client.CreateMemory(a.ctx, value, "project")
-		if err != nil {
-			return statusMsg{text: "could not save memory: " + err.Error()}
-		}
-		return a.memoryRefresh("remembered for "+scopeLabel(saved.Scope), true)
-	})
+	// The editor replaces the manager while it is open and puts it back
+	// when it closes (closeMemoryEditor, handleMemoryEditorDone).
+	a.openMemoryEditor(client.Memory{Scope: "project"})
 	return nil
 }
 
@@ -147,15 +162,7 @@ func (a *App) editMemoryAction(item overlayItem) tea.Cmd {
 	if !ok {
 		return nil
 	}
-	id := existing.ID
-	// As with a new memory, the input dialog has replaced the manager by the
-	// time this runs, so the refresh reopens it.
-	a.openInput("Edit Memory", existing.Content, "", func(value string) tea.Msg {
-		if _, err := a.client.UpdateMemory(a.ctx, id, client.MemoryPatch{Content: &value}); err != nil {
-			return statusMsg{text: "edit failed: " + err.Error()}
-		}
-		return a.memoryRefresh("memory updated", true)
-	})
+	a.openMemoryEditor(existing)
 	return nil
 }
 

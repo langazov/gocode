@@ -216,6 +216,9 @@ func (n *noteField) window(p Palette, w int) ([]string, bool) {
 	return all[start : start+budget], true
 }
 
+// HelpHeadingPrefix marks a help row as a section heading.
+const HelpHeadingPrefix = "# "
+
 // helpBody is the help panel's paragraph, or the pre-rendered rows a caller
 // supplied instead (the diff viewer's shortcut sheet).
 //
@@ -226,6 +229,13 @@ func (n *noteField) helpBody(p Palette, w int) []string {
 	lines := []string{}
 	if len(n.helpLines) > 0 {
 		for _, row := range n.helpLines {
+			// A "# " row is a section heading: Text bold, the read-only
+			// panels' idiom (§9.7). Everything else is a muted row.
+			if heading, ok := strings.CutPrefix(row, HelpHeadingPrefix); ok {
+				lines = append(lines, pad(p, PadX)+onPanel(p, p.Text, true).Render(
+					truncateToWidth(heading, max(4, w-2*PadX))))
+				continue
+			}
 			lines = append(lines, pad(p, PadX)+onPanel(p, p.TextMuted, false).Render(
 				truncateToWidth(row, max(4, w-2*PadX))))
 		}

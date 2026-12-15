@@ -226,11 +226,17 @@ func wrapWords(text string, width int) []string {
 func (a *App) viewOverlay() string {
 	panel, _ := a.overlayPanel()
 	base := a.frame(a.underlay())
+	if a.mono {
+		base = a.blankBackdrop()
+	}
 	top, left := a.overlayOrigin(lipgloss.Width(panel))
 	return a.compositeDialog(base, panel, top, left)
 }
 
 func (a *App) underlay() string {
+	if a.memEdit != nil {
+		return a.viewMemoryEditor()
+	}
 	if a.diff != nil {
 		return a.viewDiff()
 	}
@@ -347,15 +353,37 @@ func sliceCells(line string, start, end int) string {
 	return out.String()
 }
 
+// toolOutputToggleTitle labels the palette's tool-output toggle by what it
+// will do next.
+func toolOutputToggleTitle(expanded bool) string {
+	if expanded {
+		return "Collapse tool output"
+	}
+	return "Expand tool output"
+}
+
 // --- dialog content builders ----------------------------------------------------
 
 func (a *App) sessionsOverlay() {
+	a.openList("Sessions", a.sessionItems())
+	o := a.overlay
+	a.sessionsShell = o
+	o.SetSize(dialogLarge)
+	if a.active != nil {
+		o.SetCurrent(a.active.ID)
+	}
+	o.SetActions([]dialogAction{
+		{Title: "delete", Keys: "ctrl+d", OnTrigger: a.deleteSessionAction},
+		{Title: "rename", Keys: "ctrl+r", OnTrigger: a.renameSessionAction},
+	})
+}
+
+// sessionItems builds the sessions dialog's rows from a.sessions. Separate
+// from sessionsOverlay so a list that lands while the dialog is open (see
+// the sessionsMsg handler) can replace the rows in place.
+func (a *App) sessionItems() []overlayItem {
 	items := make([]overlayItem, 0, len(a.sessions))
 	today := time.Now().Format("Mon Jan 2 2006")
-	currentID := ""
-	if a.active != nil {
-		currentID = a.active.ID
-	}
 	for i := range a.sessions {
 		session := a.sessions[i]
 		// Children stay out of the session list (dialog-session-list.tsx's
@@ -392,14 +420,7 @@ func (a *App) sessionsOverlay() {
 			},
 		})
 	}
-	a.openList("Sessions", items)
-	o := a.overlay
-	o.SetSize(dialogLarge)
-	o.SetCurrent(currentID)
-	o.SetActions([]dialogAction{
-		{Title: "delete", Keys: "ctrl+d", OnTrigger: a.deleteSessionAction},
-		{Title: "rename", Keys: "ctrl+r", OnTrigger: a.renameSessionAction},
-	})
+	return items
 }
 
 // deleteSessionAction mirrors the sessions dialog's two-press delete: the
@@ -603,7 +624,7 @@ func (a *App) commandsRegistry() []overlayItem {
 	// Dynamic titles, verbatim from index.tsx: each names the action the
 	// command is about to *do*, not the state it is about to enter.
 	sidebarTitle := "Show sidebar"
-	if a.sidebar {
+	if a.sidebarShown() {
 		sidebarTitle = "Hide sidebar"
 	}
 	timestampsTitle := "Show timestamps"
@@ -613,8 +634,11 @@ func (a *App) commandsRegistry() []overlayItem {
 	items := []overlayItem{
 		{Label: "Switch session", Value: "session.list", Slash: "sessions", SlashAliases: []string{"resume", "continue"}, Category: "Session", Footer: "ctrl+x l",
 			Suggested: len(a.sessions) > 0, Action: func() tea.Msg {
+				// Opened from the cached list, refreshed behind it — the
+				// same pair ctrl+x l runs. Without the refresh a session
+				// created since boot never appeared here.
 				a.sessionsOverlay()
-				return nil
+				return a.loadSessionsCmd()
 			}},
 		{Label: "New session", Value: "session.new", Slash: "new", SlashAliases: []string{"clear"}, Category: "Session", Footer: "ctrl+x n",
 			Suggested: a.view == viewChat, Action: func() tea.Msg {
@@ -679,7 +703,9 @@ func (a *App) commandsRegistry() []overlayItem {
 			return nil
 		}},
 		{Label: sidebarTitle, Value: "session.sidebar.toggle", Category: "Session", Footer: "ctrl+x b", Action: func() tea.Msg {
-			a.sidebar = !a.sidebar
+			if cmd := a.toggleSidebar(); cmd != nil {
+				return cmd()
+			}
 			return nil
 		}},
 		{Label: timestampsTitle, Value: "session.toggle.timestamps", Slash: "timestamps", SlashAliases: []string{"toggle-timestamps"}, Category: "Session", Action: func() tea.Msg {
@@ -689,6 +715,10 @@ func (a *App) commandsRegistry() []overlayItem {
 		{Label: thinkingToggleHint(a.thinkingMode), Value: "session.toggle.thinking", Slash: "thinking", SlashAliases: []string{"toggle-thinking"}, Category: "Session", Action: func() tea.Msg {
 			a.thinkingMode = nextThinkingMode(a.thinkingMode)
 			a.invalidateRenderCache()
+			return nil
+		}},
+		{Label: toolOutputToggleTitle(a.expandAllToolOutput), Value: "session.toggle.tool_output", Slash: "expand", SlashAliases: []string{"toggle-output"}, Category: "Session", Footer: "ctrl+o", Action: func() tea.Msg {
+			a.toggleAllToolOutput()
 			return nil
 		}},
 		// session.copy: the transcript to the clipboard.
@@ -751,7 +781,7 @@ func (a *App) commandsRegistry() []overlayItem {
 			return nil
 		}},
 		{Label: "Help", Value: "help.show", Slash: "help", Category: "System", Action: func() tea.Msg {
-			a.openHelpDialog("Help", nil)
+			a.openHelpDialog("Help", helpLines())
 			return nil
 		}},
 		// session.background: push the running foreground subagents to the

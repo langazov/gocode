@@ -1,9 +1,28 @@
 package tui
 
 import (
-	"github.com/langazov/gocode-go/internal/tui/dialog"
 	"testing"
+
+	tea "charm.land/bubbletea/v2"
+
+	"github.com/langazov/gocode-go/internal/tui/dialog"
 )
+
+// editorType types text into the open memory editor, a key at a time.
+func editorType(t *testing.T, app *App, text string) {
+	t.Helper()
+	for _, r := range text {
+		msg := tea.KeyPressMsg{Code: r, Text: string(r)}
+		if r == '\n' {
+			msg = tea.KeyPressMsg{Code: tea.KeyEnter}
+		}
+		// The returned command is the cursor's blink timer; running it
+		// would only make the test sleep.
+		app.handleKey(msg)
+	}
+}
+
+func ctrlKey(r rune) tea.KeyMsg { return tea.KeyPressMsg{Code: r, Mod: tea.ModCtrl} }
 
 // Adding must work from the empty list — that is the state a user is in the
 // first time they open the manager, and the state where a create action that
@@ -16,12 +35,12 @@ func TestMemoryAddFromEmptyList(t *testing.T) {
 	}
 
 	driveCmd(t, app, app.handleOverlayKey("ctrl+a"))
-	if app.overlay == nil || app.overlay.Kind != dialog.KindInput {
-		t.Fatal("ctrl+a on an empty list did not open the input dialog")
+	if app.memEdit == nil || app.overlay != nil {
+		t.Fatal("ctrl+a on an empty list did not open the editor")
 	}
 
-	typeInto(t, app, "always run make check")
-	applyCmd(t, app, app.handleOverlayKey("enter"))
+	editorType(t, app, "always run make check")
+	driveCmd(t, app, app.handleKey(ctrlKey('s')))
 
 	saved := state.snapshot()
 	if len(saved) != 1 {
@@ -35,16 +54,20 @@ func TestMemoryAddFromEmptyList(t *testing.T) {
 	}
 }
 
-// The input dialog closes the manager on submit, so the refresh has to put it
-// back — otherwise saving drops the user out of the list they were working in.
+// The editor replaces the manager while it is open, so saving has to put the
+// manager back — otherwise saving drops the user out of the list they were
+// working in.
 func TestMemoryAddReopensTheManager(t *testing.T) {
 	app, _ := memoryTestApp(t, sampleMemories()...)
 	openMemoryDialog(t, app)
 
 	driveCmd(t, app, app.handleOverlayKey("ctrl+a"))
-	typeInto(t, app, "a new rule")
-	applyCmd(t, app, app.handleOverlayKey("enter"))
+	editorType(t, app, "a new rule")
+	driveCmd(t, app, app.handleKey(ctrlKey('s')))
 
+	if app.memEdit != nil {
+		t.Fatal("the editor stayed open after a successful save")
+	}
 	if app.overlay == nil {
 		t.Fatal("the manager did not reopen after saving")
 	}
@@ -60,25 +83,25 @@ func TestMemoryEditReopensTheManager(t *testing.T) {
 	app, state := memoryTestApp(t, sampleMemories()...)
 	o := openMemoryDialog(t, app)
 
-	applyCmd(t, app, app.editMemoryAction(o.Items()[0]))
-	if app.overlay == nil || app.overlay.Kind != dialog.KindInput {
-		t.Fatal("edit did not open the input dialog")
+	driveCmd(t, app, app.editMemoryAction(o.Items()[0]))
+	if app.memEdit == nil {
+		t.Fatal("edit did not open the editor")
 	}
-	// The input is prefilled with the current wording, so an edit is an edit
-	// rather than a retype.
-	if app.overlay.InputValue() != o.Items()[0].Label {
-		t.Errorf("input = %q, want it prefilled with %q", app.overlay.InputValue(), o.Items()[0].Label)
+	// The editor opens on the current wording, so an edit is an edit rather
+	// than a retype.
+	if got := app.memEdit.area.Value(); got != o.Items()[0].Label {
+		t.Errorf("editor = %q, want it opened on %q", got, o.Items()[0].Label)
 	}
 
-	app.overlay.SetInputValue("revised wording")
-	applyCmd(t, app, app.handleOverlayKey("enter"))
+	editorType(t, app, " revised")
+	driveCmd(t, app, app.handleKey(ctrlKey('s')))
 
 	if app.overlay == nil || app.overlay.Title != "Memories" {
 		t.Fatal("the manager did not reopen after editing")
 	}
 	var found bool
 	for _, item := range state.snapshot() {
-		if item.Content == "revised wording" {
+		if item.Content == o.Items()[0].Label+" revised" {
 			found = true
 		}
 	}

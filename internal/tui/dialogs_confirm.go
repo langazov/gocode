@@ -32,6 +32,77 @@ func (a *App) openHelpDialog(title string, helpLines []string) {
 	a.mount(dialog.NewNote(dialog.KindHelp, nil, a.statsBudget, nil).WithHelpLines(title, helpLines))
 }
 
+// helpLines is /help's keyboard sheet: every binding the chat view answers,
+// grouped by where it applies. The panel used to hold one sentence pointing
+// at ctrl+p, which lists actions but none of the scrolling, editing or
+// interrupt keys — those were documented only in the design spec.
+//
+// Keep it in step with handleKey and TUI_RECOMENDATIONS §12.2. Rows are
+// "key  action" with the key column padded to helpKeyColumn; the panel
+// truncates, never wraps, so keep the action short.
+func helpLines() []string {
+	rows := []string{
+		"# Everywhere",
+		"",
+		helpRow("ctrl+p", "Command palette: every action"),
+		helpRow("/", "Slash commands"),
+		helpRow("@", "Mention a file"),
+		helpRow("esc", "Back out of the innermost thing"),
+		helpRow("ctrl+z", "Suspend"),
+		helpRow("ctrl+x q", "Quit"),
+		"",
+		"# Prompt",
+		"",
+		helpRow("enter", "Send, or run a /command"),
+		helpRow("shift+enter, ctrl+j", "New line"),
+		helpRow("up / down", "Earlier / later prompt"),
+		helpRow("tab / shift+tab", "Next / previous agent"),
+		helpRow("ctrl+t", "Cycle model variant"),
+		helpRow("ctrl+v", "Paste"),
+		"",
+		"# Timeline",
+		"",
+		helpRow("pgup / pgdown", "Page up / down"),
+		helpRow("ctrl+alt+u / d", "Half page up / down"),
+		helpRow("ctrl+alt+y / e", "One line up / down"),
+		helpRow("ctrl+g / ctrl+alt+g", "First / last message"),
+		helpRow("ctrl+o", "Expand / collapse tool output"),
+		"",
+		"# While the agent works",
+		"",
+		helpRow("esc esc", "Interrupt"),
+		helpRow("left / right, enter", "Answer a permission prompt"),
+		helpRow("up / down, 1-9, enter", "Answer a question"),
+		"",
+		"# Session: ctrl+x, then",
+		"",
+		helpRow("l", "Switch session"),
+		helpRow("n", "New session"),
+		helpRow("m", "Switch model"),
+		helpRow("a", "Switch agent"),
+		helpRow("t", "Switch theme"),
+		helpRow("s", "Status"),
+		helpRow("g", "Jump to message"),
+		helpRow("b", "Show / hide sidebar"),
+		helpRow("c", "Compact session"),
+		helpRow("e", "Export to editor"),
+		helpRow("h", "Show / hide tips"),
+		helpRow("down", "Subagent sessions"),
+		helpRow("ctrl+r", "Rename session (no leader)"),
+	}
+	return rows
+}
+
+// helpKeyColumn is the help sheet's fixed key column, so actions align.
+const helpKeyColumn = 23
+
+func helpRow(keys, action string) string {
+	if pad := helpKeyColumn - lipgloss.Width(keys); pad > 0 {
+		keys += strings.Repeat(" ", pad)
+	}
+	return keys + action
+}
+
 // openStatusDialog opens the MCP/formatter/plugin status panel.
 func (a *App) openStatusDialog() {
 	a.mount(dialog.NewNote(dialog.KindStatus, a.statusBody, a.statsBudget, nil))
@@ -103,8 +174,12 @@ func (a *App) statusBody(p dialog.Palette, w int) []string {
 // allStatsMsg arrives — the "open synchronously from cache, refresh in the
 // background" rule every other dialog follows.
 func (a *App) openStatsOverlay() tea.Msg {
-	a.mount(dialog.NewNote(dialog.KindStats, a.statsBody, a.statsBudget, nil))
-	return a.loadAllStats()
+	a.statsShell = a.mount(dialog.NewNote(dialog.KindStats, a.statsBody, a.statsBudget, nil))
+	// The session list is refreshed alongside: stats are fetched per known
+	// session, so one created since boot would otherwise be missing (and a
+	// first session reported as "No sessions"). The sessionsMsg handler
+	// fetches the newcomers' stats when the list lands.
+	return tea.Batch(a.loadAllStats(), a.loadSessionsCmd())
 }
 
 // statsBudget is every read-only panel's row arithmetic: the balanced margin

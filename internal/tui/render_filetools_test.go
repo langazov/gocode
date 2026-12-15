@@ -118,7 +118,7 @@ func TestReadBlockShowsPathAndCollapsedContent(t *testing.T) {
 	if strings.Contains(got, "20: line 20") {
 		t.Errorf("collapsed read block should hide the rest, got %q", got)
 	}
-	if !strings.Contains(got, "click to expand") {
+	if !strings.Contains(got, "ctrl+o expands") {
 		t.Errorf("read block should hint it can be expanded, got %q", got)
 	}
 	if ref == nil || ref.id != "t1" {
@@ -207,7 +207,7 @@ func TestRunningFileToolKeepsTheSpinnerRow(t *testing.T) {
 	state := &toolState{Status: "running", Input: map[string]any{"path": "/tmp/a.go"}}
 	raw, ref := app.toolRow(client.Message{}, "t1", "read", state)
 	got := plain(raw)
-	if strings.Contains(got, "click to expand") {
+	if strings.Contains(got, "ctrl+o expands") {
 		t.Errorf("a running read has no content block, got %q", got)
 	}
 	if !strings.Contains(got, "Read /tmp/a.go") {

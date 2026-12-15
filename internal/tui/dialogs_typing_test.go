@@ -43,12 +43,24 @@ func TestTypedText(t *testing.T) {
 	}
 }
 
-// The bug as the user hits it: a memory is a sentence, and without spaces you
-// cannot write one.
+// inputTestApp opens a plain input dialog and returns where its submitted
+// value lands. (These tests used to reach one through the memory manager's
+// "new" action, which now opens the markdown editor instead.)
+func inputTestApp(t *testing.T) (*App, *string) {
+	t.Helper()
+	app := newTestApp(t, "http://example.invalid")
+	submitted := new(string)
+	app.openInput("Rename", "", "New name", func(value string) tea.Msg {
+		*submitted = value
+		return nil
+	})
+	return app, submitted
+}
+
+// The bug as the user hits it: a name is often several words, and without
+// spaces you cannot write one.
 func TestInputDialogAcceptsSpaces(t *testing.T) {
-	app, state := memoryTestApp(t)
-	openMemoryDialog(t, app)
-	driveCmd(t, app, app.handleOverlayKey("ctrl+a"))
+	app, submitted := inputTestApp(t)
 
 	for _, key := range []string{"r", "u", "n", "space", "m", "a", "k", "e"} {
 		driveCmd(t, app, app.handleOverlayKey(key))
@@ -58,16 +70,13 @@ func TestInputDialogAcceptsSpaces(t *testing.T) {
 	}
 
 	applyCmd(t, app, app.handleOverlayKey("enter"))
-	saved := state.snapshot()
-	if len(saved) != 1 || saved[0].Content != "run make" {
-		t.Errorf("saved = %+v, want the spaced content", saved)
+	if *submitted != "run make" {
+		t.Errorf("submitted = %q, want the spaced content", *submitted)
 	}
 }
 
 func TestInputDialogAcceptsNonASCII(t *testing.T) {
-	app, _ := memoryTestApp(t)
-	openMemoryDialog(t, app)
-	driveCmd(t, app, app.handleOverlayKey("ctrl+a"))
+	app, _ := inputTestApp(t)
 
 	for _, key := range []string{"c", "a", "f", "é", "space", "世", "界"} {
 		driveCmd(t, app, app.handleOverlayKey(key))
@@ -79,9 +88,7 @@ func TestInputDialogAcceptsNonASCII(t *testing.T) {
 
 // enter submits, so a newline needs its own chord.
 func TestInputDialogShiftEnterInsertsNewline(t *testing.T) {
-	app, state := memoryTestApp(t)
-	openMemoryDialog(t, app)
-	driveCmd(t, app, app.handleOverlayKey("ctrl+a"))
+	app, submitted := inputTestApp(t)
 
 	for _, key := range []string{"a", "shift+enter", "b"} {
 		driveCmd(t, app, app.handleOverlayKey(key))
@@ -112,18 +119,15 @@ func TestInputDialogShiftEnterInsertsNewline(t *testing.T) {
 	}
 
 	applyCmd(t, app, app.handleOverlayKey("enter"))
-	saved := state.snapshot()
-	if len(saved) != 1 || saved[0].Content != "a\nb" {
-		t.Errorf("saved = %+v, want the newline preserved", saved)
+	if *submitted != "a\nb" {
+		t.Errorf("submitted = %q, want the newline preserved", *submitted)
 	}
 }
 
 // A single-line entry must keep the height the dialog has always had, so the
 // growth only happens when there is something to grow for.
 func TestInputDialogHeightStableForSingleLine(t *testing.T) {
-	app, _ := memoryTestApp(t)
-	openMemoryDialog(t, app)
-	driveCmd(t, app, app.handleOverlayKey("ctrl+a"))
+	app, _ := inputTestApp(t)
 	app.overlay.SetInputValue("one line")
 	single := len(strings.Split(inputContent(t, app), "\n"))
 
