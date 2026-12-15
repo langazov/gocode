@@ -51,6 +51,10 @@ type Form struct {
 	Intro  string
 	Submit string
 	Fields []Field
+	// LinkLabel and LinkURL add a link above the fields that opens in a new
+	// tab (e.g. the website's signup page, before logging in here).
+	LinkLabel string
+	LinkURL   string
 }
 
 // SubmitFunc handles one submission. An error is shown above the form and
@@ -264,6 +268,7 @@ label { display:block; font-weight:600; margin:14px 0 6px; font-size:14px; }
 input, select { width:100%; padding:10px 12px; border:1px solid var(--line); border-radius:8px; background:var(--bg); color:var(--fg); font:inherit; }
 input:focus, select:focus { outline:2px solid var(--accent); outline-offset:1px; }
 button { margin-top:22px; width:100%; padding:11px; border:0; border-radius:8px; background:var(--accent); color:#fff; font:inherit; font-weight:600; cursor:pointer; }
+.link { color:var(--accent); font-weight:600; }
 .error { color:var(--error); margin:0 0 6px; }
 .ok { color:var(--ok); font-weight:600; }
 .brand { font-size:12px; letter-spacing:.08em; text-transform:uppercase; color:var(--muted); margin-bottom:14px; }
@@ -277,6 +282,7 @@ button { margin-top:22px; width:100%; padding:11px; border:0; border-radius:8px;
 <p class="ok">{{range lines .Done}}{{.}}<br>{{end}}</p>
 {{else}}
 {{if .Form.Intro}}<p>{{.Form.Intro}}</p>{{end}}
+{{if .Form.LinkURL}}<p><a class="link" href="{{.Form.LinkURL}}" target="_blank" rel="noopener noreferrer">{{.Form.LinkLabel}} ↗</a></p>{{end}}
 {{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
 <form method="post" autocomplete="on">
 {{range .Form.Fields}}

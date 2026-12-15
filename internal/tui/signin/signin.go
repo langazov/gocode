@@ -1,6 +1,9 @@
 // Package signin is the gocoder.org sign-in screen: a small Bubble Tea
-// program offering register / log in / skip, with the forms, validation,
-// progress and confirmation around a single injected Submit call.
+// program offering create an account / log in / skip, with the log-in form,
+// validation, progress and confirmation around a single injected Submit
+// call. Accounts are created on the website, where a signup is checked and
+// its email confirmed: "Create an account" opens the signup page in the
+// browser and waits for the user to come back and log in.
 //
 // It owns presentation only. Talking to the website and storing the key
 // belong to the caller's Submit, which keeps this package free of network
@@ -13,7 +16,6 @@ import (
 	"image/color"
 	"strings"
 	"unicode"
-	"unicode/utf8"
 
 	"charm.land/bubbles/v2/spinner"
 	"charm.land/bubbles/v2/textinput"
@@ -29,7 +31,8 @@ type Screen int
 const (
 	// ScreenMenu offers register, log in and (optionally) skip.
 	ScreenMenu Screen = iota
-	// ScreenRegister is the create-account form.
+	// ScreenRegister sends the user to the website's signup page in the
+	// browser, then on to the log-in form.
 	ScreenRegister
 	// ScreenLogin is the log-in form.
 	ScreenLogin
@@ -37,11 +40,10 @@ const (
 	screenDone
 )
 
-// Credentials is what the forms collect.
+// Credentials is what the log-in form collects.
 type Credentials struct {
-	Email       string
-	DisplayName string
-	Password    string
+	Email    string
+	Password string
 }
 
 // Result is what a successful Submit reports, for the confirmation screen.
@@ -86,9 +88,15 @@ type Options struct {
 	AllowSkip bool
 	// Notice is an optional line shown above the forms.
 	Notice string
-	// Submit registers (register == true) or logs in, and stores the
-	// result. Its error message is shown to the user as-is.
-	Submit func(ctx context.Context, register bool, c Credentials) (Result, error)
+	// SignupURL is the website's signup page, shown to the user and handed
+	// to OpenBrowser when they choose to create an account.
+	SignupURL string
+	// OpenBrowser opens a URL in the user's browser. An error (or nil
+	// OpenBrowser) leaves the URL on screen to be opened by hand.
+	OpenBrowser func(url string) error
+	// Submit logs in and stores the result. Its error message is shown to
+	// the user as-is.
+	Submit func(ctx context.Context, c Credentials) (Result, error)
 }
 
 // Run shows the sign-in screen until the user signs in, skips or cancels.
@@ -113,11 +121,12 @@ type submitDoneMsg struct {
 	err    error
 }
 
+// signupOpenedMsg reports how opening the signup page went.
+type signupOpenedMsg struct{ err error }
+
 type field struct {
 	label string
 	input textinput.Model
-	// meter shows a strength gauge under a new password.
-	meter bool
 }
 
 type menuItem struct {
@@ -137,8 +146,13 @@ type model struct {
 	fields []field
 	// focus indexes fields; len(fields) is the submit button.
 	focus int
-	// email survives switching between the two forms.
+	// email survives going back to the menu.
 	email string
+
+	// signupOpened: the browser was asked to show the signup page;
+	// signupErr: it could not be (the URL is then opened by hand).
+	signupOpened bool
+	signupErr    error
 
 	formErr  string
 	errField int
@@ -158,14 +172,20 @@ func newModel(ctx context.Context, opts Options) *model {
 	}
 	m := &model{ctx: ctx, opts: opts, st: newStyles(opts.Theme), errField: -1}
 	m.spin = spinner.New(spinner.WithSpinner(spinner.MiniDot), spinner.WithStyle(m.st.brand))
-	if opts.Start == ScreenRegister || opts.Start == ScreenLogin {
-		m.openForm(opts.Start)
+	switch opts.Start {
+	case ScreenRegister:
+		m.screen = ScreenRegister
+	case ScreenLogin:
+		m.openForm()
 	}
 	return m
 }
 
 func (m *model) Init() tea.Cmd {
 	cmds := []tea.Cmd{textinput.Blink}
+	if m.screen == ScreenRegister {
+		cmds = append(cmds, m.openSignup())
+	}
 	if m.opts.AutoTheme {
 		cmds = append(cmds, tea.RequestBackgroundColor)
 	}
@@ -199,6 +219,9 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.result = msg.result
 		m.screen = screenDone
 		return m, nil
+	case signupOpenedMsg:
+		m.signupOpened, m.signupErr = msg.err == nil, msg.err
+		return m, nil
 	case spinner.TickMsg:
 		if !m.busy {
 			return m, nil
@@ -216,6 +239,8 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch m.screen {
 		case ScreenMenu:
 			return m.updateMenu(msg)
+		case ScreenRegister:
+			return m.updateSignup(msg)
 		case screenDone:
 			switch msg.String() {
 			case "enter", "space", "esc", "q":
@@ -255,14 +280,14 @@ func (m *model) finish(s Status) (tea.Model, tea.Cmd) {
 }
 
 func (m *model) inForm() bool {
-	return m.screen == ScreenRegister || m.screen == ScreenLogin
+	return m.screen == ScreenLogin
 }
 
 // ---- menu ----
 
 func (m *model) menuItems() []menuItem {
 	items := []menuItem{
-		{title: "Create an account", desc: "Free · just an email and a password", screen: ScreenRegister},
+		{title: "Create an account", desc: "Free · opens " + m.opts.Site + " in your browser", screen: ScreenRegister},
 		{title: "Log in", desc: "Use an existing " + m.opts.Site + " account", screen: ScreenLogin},
 	}
 	if m.opts.AllowSkip {
@@ -298,30 +323,54 @@ func (m *model) choose(item menuItem) (tea.Model, tea.Cmd) {
 	if item.skip {
 		return m.finish(StatusSkipped)
 	}
-	return m, m.openForm(item.screen)
+	if item.screen == ScreenRegister {
+		m.screen = ScreenRegister
+		return m, m.openSignup()
+	}
+	return m, m.openForm()
 }
 
-// ---- forms ----
+// ---- creating an account (in the browser) ----
 
-func (m *model) openForm(screen Screen) tea.Cmd {
-	m.screen = screen
+// openSignup asks the browser to show the website's signup page.
+func (m *model) openSignup() tea.Cmd {
+	m.signupOpened, m.signupErr = false, nil
+	open, url := m.opts.OpenBrowser, m.opts.SignupURL
+	return func() tea.Msg {
+		if open == nil || url == "" {
+			return signupOpenedMsg{err: errors.New("no browser to open")}
+		}
+		return signupOpenedMsg{err: open(url)}
+	}
+}
+
+func (m *model) updateSignup(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "enter", "space":
+		return m, m.openForm()
+	case "o":
+		return m, m.openSignup()
+	case "esc":
+		if m.opts.Start == ScreenMenu {
+			m.screen = ScreenMenu
+			return m, nil
+		}
+		return m.finish(StatusCancelled)
+	}
+	return m, nil
+}
+
+// ---- log-in form ----
+
+func (m *model) openForm() tea.Cmd {
+	m.screen = ScreenLogin
 	m.formErr, m.errField = "", -1
 	email := m.newInput("you@example.com", false)
 	email.SetValue(m.email)
-	if screen == ScreenRegister {
-		m.fields = []field{
-			{label: "Email", input: email},
-			{label: "Display name", input: m.newInput("How gocoder.org greets you", false)},
-			{label: "Password", input: m.newInput("At least 8 characters", true), meter: true},
-			{label: "Confirm password", input: m.newInput("Type it again", true)},
-		}
-	} else {
-		m.fields = []field{
-			{label: "Email", input: email},
-			{label: "Password", input: m.newInput("", true)},
-		}
+	m.fields = []field{
+		{label: "Email", input: email},
+		{label: "Password", input: m.newInput("", true)},
 	}
-	m.syncPlaceholders()
 	start := 0
 	if m.email != "" {
 		start = 1
@@ -390,26 +439,12 @@ func (m *model) updateForm(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if m.fields[m.focus].input.Value() != before {
 		// A stale complaint about what the user is now fixing only nags.
 		m.formErr, m.errField = "", -1
-		m.syncPlaceholders()
 	}
 	return m, cmd
 }
 
-// syncPlaceholders previews the display name registration will fall back
-// to, so leaving it empty is a visible choice rather than a surprise.
-func (m *model) syncPlaceholders() {
-	if m.screen != ScreenRegister {
-		return
-	}
-	if local := localPart(m.fields[0].input.Value()); local != "" {
-		m.fields[1].input.Placeholder = local
-	} else {
-		m.fields[1].input.Placeholder = "How gocoder.org greets you"
-	}
-}
-
 func (m *model) submit() (tea.Model, tea.Cmd) {
-	creds, bad, err := m.validate()
+	creds, bad, err := ValidateLogin(m.fields[0].input.Value(), m.fields[1].input.Value())
 	if err != nil {
 		m.formErr, m.errField = err.Error(), bad
 		return m, m.focusField(bad)
@@ -417,24 +452,15 @@ func (m *model) submit() (tea.Model, tea.Cmd) {
 	m.formErr, m.errField = "", -1
 	m.email = creds.Email
 	m.busy = true
-	register := m.screen == ScreenRegister
 	ctx, submit := m.ctx, m.opts.Submit
 	return m, tea.Batch(m.spin.Tick, func() tea.Msg {
-		result, err := submit(ctx, register, creds)
+		result, err := submit(ctx, creds)
 		return submitDoneMsg{result: result, err: err}
 	})
 }
 
-// validate checks what the server would reject anyway, so the common
-// mistakes are caught instantly and point at the field to fix.
-func (m *model) validate() (Credentials, int, error) {
-	if m.screen == ScreenLogin {
-		return ValidateLogin(m.fields[0].input.Value(), m.fields[1].input.Value())
-	}
-	return ValidateRegister(m.fields[0].input.Value(), m.fields[1].input.Value(), m.fields[2].input.Value(), m.fields[3].input.Value())
-}
-
-// ValidateLogin checks a log-in form. The int is the index of the field to
+// ValidateLogin checks a log-in form, so the common mistakes are caught
+// instantly and point at the field to fix. The int is the index of the field to
 // fix (email, password), -1 when valid. Other sign-in surfaces (the ACP
 // agent's loopback page) share these rules.
 func ValidateLogin(email, password string) (Credentials, int, error) {
@@ -448,81 +474,10 @@ func ValidateLogin(email, password string) (Credentials, int, error) {
 	return Credentials{Email: email, Password: password}, -1, nil
 }
 
-// ValidateRegister checks a create-account form. The int is the index of the
-// field to fix (email, name, password, confirm), -1 when valid. A blank
-// display name defaults to the email's local part.
-func ValidateRegister(email, name, password, confirm string) (Credentials, int, error) {
-	email = strings.TrimSpace(email)
-	if !plausibleEmail(email) {
-		return Credentials{}, 0, errors.New("enter a valid email address")
-	}
-	name = strings.TrimSpace(name)
-	if name == "" {
-		name = localPart(email)
-	}
-	if utf8.RuneCountInString(name) > 64 {
-		return Credentials{}, 1, errors.New("display name must be at most 64 characters")
-	}
-	if len(password) < 8 {
-		return Credentials{}, 2, errors.New("password must be at least 8 characters")
-	}
-	if len(password) > 128 {
-		return Credentials{}, 2, errors.New("password must be at most 128 characters")
-	}
-	if confirm != password {
-		return Credentials{}, 3, errors.New("passwords don't match")
-	}
-	return Credentials{Email: email, DisplayName: name, Password: password}, -1, nil
-}
-
 func plausibleEmail(email string) bool {
 	at := strings.LastIndex(email, "@")
 	return at > 0 && at < len(email)-1 && strings.Contains(email[at+1:], ".") &&
 		!strings.ContainsFunc(email, unicode.IsSpace)
-}
-
-func localPart(email string) string {
-	local, _, ok := strings.Cut(strings.TrimSpace(email), "@")
-	if !ok {
-		return ""
-	}
-	return local
-}
-
-// strength scores a password 0-4 on length and character variety. It is a
-// nudge, not a gate: the server's only rule is 8-128 bytes.
-func strength(password string) (int, string) {
-	var lower, upper, digit, symbol bool
-	for _, r := range password {
-		switch {
-		case unicode.IsLower(r):
-			lower = true
-		case unicode.IsUpper(r):
-			upper = true
-		case unicode.IsDigit(r):
-			digit = true
-		default:
-			symbol = true
-		}
-	}
-	if len(password) < 8 {
-		return 0, "too short"
-	}
-	score := 1
-	if len(password) >= 12 {
-		score++
-	}
-	if lower && upper {
-		score++
-	}
-	if digit || symbol {
-		score++
-	}
-	if digit && symbol && len(password) >= 12 {
-		score++
-	}
-	score = min(score, 4)
-	return score, [...]string{"too short", "weak", "fair", "good", "strong"}[score]
 }
 
 // ---- layout ----
@@ -554,6 +509,8 @@ func (m *model) render() string {
 	switch m.screen {
 	case ScreenMenu:
 		body = m.viewMenu()
+	case ScreenRegister:
+		body = m.viewSignup()
 	case screenDone:
 		body = m.viewDone()
 	default:
@@ -588,11 +545,28 @@ func (m *model) viewMenu() string {
 	return lipgloss.JoinVertical(lipgloss.Left, rows...)
 }
 
+func (m *model) viewSignup() string {
+	status := m.st.muted.Render("Opening your browser…")
+	switch {
+	case m.signupErr != nil:
+		status = m.st.warning.Render("Couldn't open a browser — open this address yourself:")
+	case m.signupOpened:
+		status = m.st.successText.Render("✓") + m.st.text.Render(" The signup page is open in your browser.")
+	}
+	rows := []string{
+		m.st.title.Render("Create your " + m.opts.Site + " account"),
+		m.st.muted.Render("Accounts are created on the website. Sign up there — it is free and takes an email and a password — then come back here to log in."),
+		"",
+		status,
+		m.st.info.Render(m.opts.SignupURL),
+		"",
+		m.st.buttonFocused.Render("I have my account — log in"),
+	}
+	return lipgloss.JoinVertical(lipgloss.Left, rows...)
+}
+
 func (m *model) viewForm() string {
 	title, action, busy := "Log in to "+m.opts.Site, "Log in", "Signing you in…"
-	if m.screen == ScreenRegister {
-		title, action, busy = "Create your "+m.opts.Site+" account", "Create account", "Creating your account…"
-	}
 	rows := []string{m.st.title.Render(title), ""}
 	for i, f := range m.fields {
 		bar, label := "  ", m.st.label
@@ -602,11 +576,7 @@ func (m *model) viewForm() string {
 		if i == m.errField {
 			bar = m.st.errorText.Render("┃ ")
 		}
-		rows = append(rows, "  "+label.Render(f.label), bar+f.input.View())
-		if f.meter && f.input.Value() != "" {
-			rows = append(rows, "  "+m.meter(f.input.Value()))
-		}
-		rows = append(rows, "")
+		rows = append(rows, "  "+label.Render(f.label), bar+f.input.View(), "")
 	}
 	if m.formErr != "" {
 		rows = append(rows, m.st.errorText.Render("✗ "+m.formErr), "")
@@ -621,21 +591,6 @@ func (m *model) viewForm() string {
 		rows = append(rows, button.Render(action))
 	}
 	return lipgloss.JoinVertical(lipgloss.Left, rows...)
-}
-
-func (m *model) meter(password string) string {
-	score, label := strength(password)
-	fill := [...]lipgloss.Style{m.st.errorText, m.st.errorText, m.st.warning, m.st.info, m.st.successText}[score]
-	var b strings.Builder
-	for i := 1; i <= 4; i++ {
-		if i <= score {
-			b.WriteString(fill.Render("━━━"))
-		} else {
-			b.WriteString(m.st.faint.Render("━━━"))
-		}
-		b.WriteString(" ")
-	}
-	return b.String() + fill.Render(label)
 }
 
 func (m *model) viewDone() string {
@@ -679,6 +634,12 @@ func (m *model) helpLine() string {
 			esc = "skip"
 		}
 		pairs = []string{"↑/↓", "choose", "enter", "select", "esc", esc}
+	case m.screen == ScreenRegister:
+		esc := "cancel"
+		if m.opts.Start == ScreenMenu {
+			esc = "back"
+		}
+		pairs = []string{"enter", "log in", "o", "open again", "esc", esc}
 	case m.screen == screenDone:
 		pairs = []string{"enter", "continue"}
 	default:

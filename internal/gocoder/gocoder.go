@@ -94,15 +94,10 @@ func NewClient(baseURL string) *Client {
 	return &Client{BaseURL: strings.TrimRight(baseURL, "/"), HTTP: &http.Client{Timeout: 30 * time.Second}}
 }
 
-// Register creates an account and returns its session.
-func (c *Client) Register(ctx context.Context, email, password, displayName string) (*Session, error) {
-	var session Session
-	body := map[string]string{"email": email, "password": password, "displayName": displayName}
-	if err := c.do(ctx, http.MethodPost, "/api/auth/register", "", body, &session); err != nil {
-		return nil, err
-	}
-	return &session, nil
-}
+// SignupURL is the website's signup page. Accounts are created there, in a
+// browser: a signup solves the site's slider puzzle and its email is
+// confirmed, neither of which a terminal can do.
+func (c *Client) SignupURL() string { return c.BaseURL + "/#/register" }
 
 // Login signs in to an existing account.
 func (c *Client) Login(ctx context.Context, email, password string) (*Session, error) {

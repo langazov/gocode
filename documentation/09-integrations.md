@@ -521,10 +521,10 @@ the agent itself.
 | Method id | Kind | What it does |
 |---|---|---|
 | `gocode-login` | agent | Succeeds when credentials already exist (stored, env var, or gocoder.org); `auth_required` (`-32000`) otherwise |
-| `gocoder-login` · `gocoder-register` | agent | Log in to / sign up for gocoder.org on the loopback page: the same exchange as `gocode login` (session → named API key → `gocoder.json`), settings-sync restore included; a replaced account's key is revoked |
+| `gocoder-login` · `gocoder-register` | agent | Log in to gocoder.org on the loopback page (`gocoder-register` first links to the website's signup page, where accounts are created): the same exchange as `gocode login` (session → named API key → `gocoder.json`), settings-sync restore included; a replaced account's key is revoked |
 | `oauth:<provider>:<n>` | agent | A provider's OAuth flow (ChatGPT, GitHub Copilot, OpenCode, …): its consent or device page is handed to the client, the device code goes in the elicitation message. Non-secret prompts (Copilot deployment type) use form elicitation; without it, each prompt's default |
 | `provider-api-key` | agent | Pick any catalog provider and paste its API key on the loopback page (default model's provider preselected) |
-| `gocoder-terminal-login` · `gocoder-terminal-register` | terminal | `gocode acp --login --login-target=gocoder[-register]`: the interactive gocoder.org sign-in |
+| `gocoder-terminal-login` · `gocoder-terminal-register` | terminal | `gocode acp --login --login-target=gocoder[-register]`: the interactive gocoder.org sign-in (`-register` opens the website's signup page in the browser first) |
 | `gocode-terminal-login` | terminal | `gocode acp --login`: the interactive `gocode auth login` flow |
 
 Terminal methods are only offered to clients advertising `auth.terminal`, and

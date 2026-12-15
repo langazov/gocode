@@ -28,7 +28,7 @@ func loginCommand() *clix.Command {
 func registerCommand() *clix.Command {
 	return &clix.Command{
 		Name:     "register",
-		Describe: "create a gocoder.org account",
+		Describe: "create a gocoder.org account (opens the signup page in your browser), then log in",
 		Run:      func(*clix.Args) error { return runGocoderSignIn(true) },
 	}
 }

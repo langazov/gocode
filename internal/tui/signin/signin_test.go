@@ -12,22 +12,31 @@ import (
 )
 
 type recorder struct {
-	calls    int
-	register bool
-	creds    Credentials
-	result   Result
-	err      error
+	calls  int
+	creds  Credentials
+	result Result
+	err    error
+	// opened collects the URLs handed to the browser; openErr fails them.
+	opened  []string
+	openErr error
 }
 
-func (r *recorder) submit(_ context.Context, register bool, c Credentials) (Result, error) {
+func (r *recorder) submit(_ context.Context, c Credentials) (Result, error) {
 	r.calls++
-	r.register, r.creds = register, c
+	r.creds = c
 	return r.result, r.err
+}
+
+func (r *recorder) open(url string) error {
+	r.opened = append(r.opened, url)
+	return r.openErr
 }
 
 func newTestModel(opts Options, rec *recorder) *model {
 	opts.Theme = theme.Dark()
 	opts.Submit = rec.submit
+	opts.SignupURL = "https://gocoder.org/#/register"
+	opts.OpenBrowser = rec.open
 	return newModel(context.Background(), opts)
 }
 
@@ -81,33 +90,40 @@ func settle(t *testing.T, m *model, cmd tea.Cmd) {
 					run(sub)
 				}
 			}
-		case submitDoneMsg:
+		case submitDoneMsg, signupOpenedMsg:
 			m.Update(msg)
 		}
 	}
 	run(cmd)
 }
 
-func TestRegisterFromMenu(t *testing.T) {
+func TestCreateAccountOpensTheSignupPageThenLogsIn(t *testing.T) {
 	rec := &recorder{result: Result{Name: "alice", Email: "alice@example.com", KeyPrefix: "gk_ab12", Path: "/tmp/gocoder.json"}}
 	m := newTestModel(Options{AllowSkip: true}, rec)
 
-	press(m, "enter") // "Create an account" is first
-	if m.screen != ScreenRegister {
-		t.Fatalf("screen = %v, want register", m.screen)
+	settle(t, m, press(m, "enter")) // "Create an account" is first
+	if m.screen != ScreenRegister || len(rec.opened) != 1 || rec.opened[0] != "https://gocoder.org/#/register" {
+		t.Fatalf("screen = %v, opened = %v", m.screen, rec.opened)
+	}
+	if out := m.render(); !strings.Contains(out, "open in your browser") || !strings.Contains(out, "https://gocoder.org/#/register") {
+		t.Fatalf("render:\n%s", out)
+	}
+	settle(t, m, press(m, "o")) // open it again
+	if len(rec.opened) != 2 {
+		t.Fatalf("opened = %v", rec.opened)
+	}
+
+	press(m, "enter") // back from the browser: log in
+	if m.screen != ScreenLogin {
+		t.Fatalf("screen = %v, want login", m.screen)
 	}
 	typeText(m, "alice@example.com")
-	press(m, "tab", "tab") // leave the display name to its default
-	typeText(m, "correct-horse")
 	press(m, "tab")
 	typeText(m, "correct-horse")
 	settle(t, m, press(m, "enter"))
 
-	if rec.calls != 1 || !rec.register {
-		t.Fatalf("submit calls=%d register=%v", rec.calls, rec.register)
-	}
-	if rec.creds != (Credentials{Email: "alice@example.com", DisplayName: "alice", Password: "correct-horse"}) {
-		t.Fatalf("creds = %+v", rec.creds)
+	if rec.calls != 1 || rec.creds != (Credentials{Email: "alice@example.com", Password: "correct-horse"}) {
+		t.Fatalf("submit calls=%d creds=%+v", rec.calls, rec.creds)
 	}
 	if m.screen != screenDone || !strings.Contains(m.render(), "Welcome, alice.") {
 		t.Fatalf("screen = %v, render:\n%s", m.screen, m.render())
@@ -121,27 +137,31 @@ func TestRegisterFromMenu(t *testing.T) {
 	}
 }
 
-func TestRegisterValidationBlocksSubmit(t *testing.T) {
-	rec := &recorder{}
+func TestSignupPageThatCannotBeOpenedShowsItsAddress(t *testing.T) {
+	rec := &recorder{openErr: errors.New("no display")}
 	m := newTestModel(Options{Start: ScreenRegister}, rec)
+	settle(t, m, m.Init())
 
-	typeText(m, "alice@example.com")
-	press(m, "tab", "tab")
-	typeText(m, "correct-horse")
-	press(m, "tab")
-	typeText(m, "correct-hose")
-	press(m, "enter")
+	if len(rec.opened) != 1 {
+		t.Fatalf("opened = %v", rec.opened)
+	}
+	if out := m.render(); !strings.Contains(out, "Couldn't open a browser") || !strings.Contains(out, "https://gocoder.org/#/register") {
+		t.Fatalf("render:\n%s", out)
+	}
+	if rec.calls != 0 {
+		t.Fatal("nothing may be submitted from the signup step")
+	}
+	press(m, "esc") // started here: nowhere to go back to
+	if !m.quitting || m.outcome.Status != StatusCancelled {
+		t.Fatalf("outcome = %+v", m.outcome)
+	}
+}
 
-	if rec.calls != 0 || m.busy {
-		t.Fatalf("submitted despite a mismatch: calls=%d busy=%v", rec.calls, m.busy)
-	}
-	if m.errField != 3 || m.focus != 3 || !strings.Contains(m.render(), "passwords don't match") {
-		t.Fatalf("errField=%d focus=%d render:\n%s", m.errField, m.focus, m.render())
-	}
-	// Fixing the field clears the complaint.
-	typeText(m, "x")
-	if m.formErr != "" {
-		t.Fatalf("error not cleared on edit: %q", m.formErr)
+func TestSignupStepGoesBackToTheMenu(t *testing.T) {
+	m := newTestModel(Options{AllowSkip: true}, &recorder{})
+	press(m, "enter", "esc")
+	if m.screen != ScreenMenu || m.quitting {
+		t.Fatalf("screen = %v quitting = %v", m.screen, m.quitting)
 	}
 }
 
@@ -215,22 +235,5 @@ func TestMenuWithoutSkip(t *testing.T) {
 	press(m, "esc")
 	if m.outcome.Status != StatusCancelled {
 		t.Fatalf("outcome = %+v", m.outcome)
-	}
-}
-
-func TestStrength(t *testing.T) {
-	for _, tc := range []struct {
-		password string
-		score    int
-	}{
-		{"short", 0},
-		{"alllowercase", 2},
-		{"Mixedcase", 2},
-		{"Mixedcase12", 3},
-		{"Much-Longer-Passphrase-42", 4},
-	} {
-		if got, _ := strength(tc.password); got != tc.score {
-			t.Errorf("strength(%q) = %d, want %d", tc.password, got, tc.score)
-		}
 	}
 }

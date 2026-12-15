@@ -12,18 +12,16 @@ import (
 	"github.com/langazov/gocode-go/internal/tui/signin"
 )
 
-// fakeGocoder serves the three endpoints sign-in uses. Registered and
-// known accounts share one password.
+// fakeGocoder serves the endpoints sign-in uses. Every account has the
+// same password. Registering is not among them: accounts are created on
+// the website.
 func fakeGocoder(t *testing.T) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]string
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		user := `{"id":"u1","email":"` + body["email"] + `","displayName":"` + body["displayName"] + `"}`
+		user := `{"id":"u1","email":"` + body["email"] + `","displayName":"alice"}`
 		switch r.URL.Path {
-		case "/api/auth/register":
-			w.WriteHeader(http.StatusCreated)
-			_, _ = w.Write([]byte(`{"token":"jwt","expiresAt":"2026-09-13T00:00:00Z","user":` + user + `}`))
 		case "/api/auth/login":
 			if body["password"] != "correct-horse" {
 				w.WriteHeader(http.StatusUnauthorized)
@@ -46,13 +44,11 @@ func fakeGocoder(t *testing.T) *httptest.Server {
 	return srv
 }
 
-func TestSubmitterRegisterStoresKey(t *testing.T) {
+func TestSubmitterLoginStoresKey(t *testing.T) {
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
 	submit := submitter(gocoder.NewClient(fakeGocoder(t).URL), nil)
 
-	result, err := submit(context.Background(), true, signin.Credentials{
-		Email: "alice@example.com", DisplayName: "alice", Password: "correct-horse",
-	})
+	result, err := submit(context.Background(), signin.Credentials{Email: "alice@example.com", Password: "correct-horse"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,7 +65,7 @@ func TestSubmitterRejectedLogin(t *testing.T) {
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
 	submit := submitter(gocoder.NewClient(fakeGocoder(t).URL), nil)
 
-	_, err := submit(context.Background(), false, signin.Credentials{Email: "alice@example.com", Password: "wrong-password"})
+	_, err := submit(context.Background(), signin.Credentials{Email: "alice@example.com", Password: "wrong-password"})
 	if err == nil || err.Error() != "invalid email or password" || unreachable(err) {
 		t.Fatalf("err = %v (unreachable=%v)", err, unreachable(err))
 	}
@@ -82,8 +78,14 @@ func TestSubmitterUnreachable(t *testing.T) {
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
 	submit := submitter(gocoder.NewClient("http://127.0.0.1:1"), nil)
 
-	_, err := submit(context.Background(), false, signin.Credentials{Email: "alice@example.com", Password: "correct-horse"})
+	_, err := submit(context.Background(), signin.Credentials{Email: "alice@example.com", Password: "correct-horse"})
 	if err == nil || !strings.HasPrefix(err.Error(), "couldn't reach 127.0.0.1:1") || !unreachable(err) {
 		t.Fatalf("err = %v (unreachable=%v)", err, unreachable(err))
+	}
+}
+
+func TestSignupHappensOnTheWebsite(t *testing.T) {
+	if got := gocoder.NewClient("https://gocoder.org/").SignupURL(); got != "https://gocoder.org/#/register" {
+		t.Fatalf("SignupURL = %q", got)
 	}
 }
