@@ -22,6 +22,15 @@ outputs:
 runs:
   using: composite
   steps:
+    # flutter-action's setup script unpacks the SDK with `unzip`, which the
+    # windows-latest image stopped shipping on Git Bash's PATH (first seen
+    # 2026-12-15, the v0.5.6 release). Chocolatey's shim directory is already
+    # on PATH, so the install is visible to the steps that follow.
+    - name: Ensure unzip (Windows)
+      if: runner.os == 'Windows'
+      shell: bash
+      run: command -v unzip >/dev/null 2>&1 || choco install unzip -y --no-progress
+
     - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
       with:
         channel: stable
