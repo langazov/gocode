@@ -2524,9 +2524,9 @@ func (a *App) View() string {
 		content = a.applySelectionHighlight(content)
 	}
 	if a.mono {
-		content = a.monoFrame(content)
+		return a.monoFrame(content)
 	}
-	return content
+	return a.paintFrame(content)
 }
 
 // sessionBusy ports context/sync.tsx's status():
@@ -2595,34 +2595,16 @@ func (p program) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 // with no button held, matching dialog-select.tsx's onMouseMove/onMouseOver
 // (same rationale as the removed Run() options it replaces).
 //
-// BackgroundColor/ForegroundColor set the terminal's own default colors (an
-// OSC 11/10 the renderer sends once per change, not a per-cell fill) to the
-// theme's, the same way opentui's renderer paints its root surface: none of
-// this app's components fill the *whole* screen themselves — home's empty
-// space above the prompt, and any cell no component's style happens to
-// touch, is left to whatever the terminal's own default colors are. Every
-// bundled theme's dark background happens to read fine against a typical
-// terminal's own (usually dark) default, which is what made this go
-// unnoticed until a light theme sat light-on-dark text over a terminal
-// still defaulting to black.
+// The terminal's own default colors (tea.View's BackgroundColor and
+// ForegroundColor, an OSC 11/10) are deliberately not set. They used to be,
+// to cover the cells no component paints; see paintFrame for why that could
+// not be relied on and what replaced it. App.View now returns a frame in
+// which every cell carries its colors.
 func (p program) View() tea.View {
 	v := tea.NewView(p.app.View())
 	v.AltScreen = true
 	v.MouseMode = tea.MouseModeAllMotion
 	v.WindowTitle = p.app.windowTitle
-	// lipgloss.NoColor marks a theme (lucent-orng) that deliberately leaves
-	// background transparent to let the terminal's own color/wallpaper show
-	// through; forcing it here would paint over that on every such theme.
-	//
-	// Neither is set under NO_COLOR: they repaint the whole terminal in the
-	// theme's colors, which is the one thing that mode asks not to happen.
-	if p.app.mono {
-		return v
-	}
-	if _, transparent := p.app.theme.Background.(lipgloss.NoColor); !transparent {
-		v.BackgroundColor = p.app.theme.Background
-	}
-	v.ForegroundColor = p.app.theme.Text
 	return v
 }
 

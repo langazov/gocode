@@ -55,8 +55,9 @@ App.View()      ──▶ currentFrame() ──▶ one string
                      ├─ viewHome() | viewChat()      (route)
                      ├─ compositeToast(base)         (toast splice)
                      ├─ viewOverlay()                (canvas composite: dim + dialog layer)
-                     └─ applySelectionHighlight()    (drag selection)
-program.View()  ──▶ tea.View{AltScreen, MouseModeAllMotion, BackgroundColor…}
+                     ├─ applySelectionHighlight()    (drag selection)
+                     └─ paintFrame() | monoFrame()   (every cell colored; or NO_COLOR)
+program.View()  ──▶ tea.View{AltScreen, MouseModeAllMotion}
 ```
 
 ### Rules that follow from this
@@ -226,9 +227,11 @@ cells.
 - Every theme reassignment goes through `a.setTheme(t)`, never a bare
   `a.theme = t`. Derived state (the textarea's baked-in `Styles`) is re-synced
   there; a bare assignment leaves the prompt box rendering the old palette.
-- `program.View()` sets terminal default fg/bg via OSC so cells no component
-  touches still match the theme — **except** when `Background` is
-  `lipgloss.NoColor` (a deliberately transparent theme). Preserve that check.
+- `paintFrame()` gives every cell of the finished frame the theme's
+  `Background` and `Text`, so cells no component touches still match the
+  theme — **except** when `Background` is `lipgloss.NoColor` (a deliberately
+  transparent theme). Preserve that check. The terminal's own default colors
+  are never set (§17).
 - New themes are JSON assets, not Go code.
 
 ---
@@ -1515,9 +1518,27 @@ Never animate anything that is not communicating progress. All alphas go through
 ## 17. Terminal compatibility and accessibility
 
 - **Never color-only.** Every state has a glyph or word alongside its color.
-- **Never assume a background.** Cells no component paints inherit the
-  terminal's defaults; `program.View()` sets those via OSC 10/11, and themes
-  that deliberately opt out (`lipgloss.NoColor`) must be left transparent.
+- **Never assume a background, and never change the terminal's.** No
+  component fills the screen, so a frame has cells nothing painted: gaps
+  between blocks, whatever follows a span's reset. `paintFrame` (`surface.go`)
+  closes them in one pass over the finished frame — a reset is followed by
+  the base colors, SGR 39/49 become the base colors, every line is padded to
+  the full width and the frame to the full height. Themes that deliberately
+  opt out (`lipgloss.NoColor`) are left transparent.
+  The earlier approach, setting the terminal's defaults with OSC 10/11
+  (`tea.View.BackgroundColor`), is **not to be reintroduced**: Apple Terminal
+  and the Linux console ignore it (the profile's background showed between
+  the theme's panels); where it works it replaces the user's background,
+  transparency included; tmux applies it to the pane; and it stays that way
+  if the reset (OSC 110/111) is unsupported, dropped, or never sent because
+  the process was killed.
+- **Colors are written as truecolor and downsampled by the renderer** to the
+  terminal's profile (256 or 16 colors). Do not branch on the profile, and do
+  not emit basic-palette colors (SGR 30–37/40–47) for anything that must
+  match a theme surface: those are the *user's* palette, and "black" there is
+  frequently not black. Check a change at 256 colors (`COLORTERM=` unset,
+  `TERM=xterm-256color` — Apple Terminal, most tmux and ssh sessions), not
+  only in a truecolor terminal.
 - **No emoji, no astral-plane glyphs, no zero-width joiners.** Width is
   unreliable. Stick to §5.
 - **Measure with `lipgloss.Width`**, never `len()` — except where a *content*
@@ -1530,11 +1551,10 @@ Never animate anything that is not communicating progress. All alphas go through
   selection in the interface) becomes reverse video, the muted foreground
   becomes faint, and all color is removed. Dialogs are composited over a
   cleared screen (`blankBackdrop`) because a panel's edge is its background,
-  the narrow sidebar drawer gets a `│` rule, and the terminal's default colors
-  are not set. A new selection style needs no special case as long as its
+  the narrow sidebar drawer gets a `│` rule, and nothing is painted. A new selection style needs no special case as long as its
   fill is one of the theme's accent tokens.
-- Light and dark themes must both be checked — a light theme over a terminal
-  still defaulting to black is how the OSC default-color bug was found.
+- Light and dark themes must both be checked, each over a terminal whose own
+  background is the opposite — that pairing is what shows an unpainted cell.
 
 ---
 
@@ -1685,6 +1705,9 @@ Each of these has actually shipped and been fixed. Do not reintroduce them.
 | `composite.go` | Modal backdrop: Canvas + Compositor cell dimming |
 | `mouse.go` | Wheel, click routing, drag selection |
 | `link.go` | OSC 8 hyperlinks and hit spans |
+| `surface.go` | `paintFrame`: every cell's colors made explicit; the terminal's defaults left alone (§17) |
+| `mono.go` | `monoFrame`: the `NO_COLOR` rewrite (§17) |
+| `question.go` | The question prompt (§8.4) |
 | `promptsize.go` | Prompt growth and clamping |
 | `styles.go` | Semantic style set derived from the theme |
 | `components.go` | Reusable panel/button/hint/row style builders |
