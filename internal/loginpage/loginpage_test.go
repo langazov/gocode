@@ -126,3 +126,26 @@ func TestPageWaitEndsWithContext(t *testing.T) {
 		t.Fatalf("Wait after cancel: %v", err)
 	}
 }
+
+func TestPageLinksOutInANewTab(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	form := testForm()
+	form.LinkLabel, form.LinkURL = "Create your account", "https://gocoder.org/#/register"
+	page, err := Serve(ctx, form, func(context.Context, map[string]string) (string, error) { return "ok", nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer page.Close()
+
+	response, err := http.Get(page.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	body, _ := io.ReadAll(response.Body)
+	want := `<a class="link" href="https://gocoder.org/#/register" target="_blank" rel="noopener noreferrer">Create your account`
+	if !strings.Contains(string(body), want) {
+		t.Fatalf("no signup link in the page:\n%s", body)
+	}
+}

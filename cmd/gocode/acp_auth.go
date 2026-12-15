@@ -182,7 +182,7 @@ func (a *acpAuth) Methods(ctx context.Context) []acp.AuthMethod {
 		{
 			ID:          acpGocoderRegister,
 			Name:        "Create a " + site + " account",
-			Description: "Sign up for free in the browser — just an email and a password.",
+			Description: "Sign up for free on " + site + " in the browser, then log in.",
 			NeedsURL:    true,
 		},
 	}
@@ -210,7 +210,7 @@ func (a *acpAuth) Methods(ctx context.Context) []acp.AuthMethod {
 		acp.AuthMethod{
 			ID:          acpGocoderTerminalRegister,
 			Name:        "Create a " + site + " account from the terminal",
-			Description: "Sign up for " + site + " interactively.",
+			Description: "Opens the " + site + " signup page in the browser, then logs in from the terminal.",
 			Args:        []string{"--login", "--login-target=" + loginTargetGocoderRegister},
 		},
 	)
@@ -251,10 +251,11 @@ func openLoginPage(ctx context.Context, ui acp.LoginUI, url, message string) err
 	return nil
 }
 
-// gocoderLogin signs in to (or signs up for) gocoder.org through a loopback
-// page: the same exchange as `gocode login` — session token → named API key
-// → gocoder.json, plus the settings-sync restore, which needs the password
-// and so can only happen here.
+// gocoderLogin signs in to gocoder.org through a loopback page: the same
+// exchange as `gocode login` — session token → named API key →
+// gocoder.json, plus the settings-sync restore, which needs the password
+// and so can only happen here. With register the page first sends the user
+// to the website's signup page: accounts are created there, not here.
 func (a *acpAuth) gocoderLogin(ctx context.Context, register bool, ui acp.LoginUI) error {
 	client := gocoder.NewClient("")
 	site := displayHost(client.BaseURL)
@@ -275,36 +276,21 @@ func (a *acpAuth) gocoderLogin(ctx context.Context, register bool, ui acp.LoginU
 		},
 	}
 	if register {
-		form = loginpage.Form{
-			Title:  "Create a " + site + " account",
-			Intro:  "Free — just an email and a password. Your editor never sees the password.",
-			Submit: "Create account",
-			Fields: []loginpage.Field{
-				{Name: "email", Label: "Email", Type: "email", Required: true},
-				{Name: "name", Label: "Display name (optional)", Type: "text"},
-				{Name: "password", Label: "Password (8–128 characters)", Type: "password", Required: true},
-				{Name: "confirm", Label: "Confirm password", Type: "password", Required: true},
-			},
-		}
+		form.Title = "Create a " + site + " account"
+		form.Intro = "First create your account on " + site + " — it is free and opens in a new tab. Then log in here to sign gocode in on this machine; your editor never sees the password."
+		form.LinkLabel = "Create your account on " + site
+		form.LinkURL = client.SignupURL()
 	}
 	if previous != nil {
 		form.Intro = fmt.Sprintf("Signed in as %s — continuing replaces that account. ", previous.Email) + form.Intro
 	}
 
 	page, err := loginpage.Serve(ctx, form, func(ctx context.Context, v map[string]string) (string, error) {
-		validate := func() (signin.Credentials, int, error) {
-			return signin.ValidateLogin(v["email"], v["password"])
-		}
-		if register {
-			validate = func() (signin.Credentials, int, error) {
-				return signin.ValidateRegister(v["email"], v["name"], v["password"], v["confirm"])
-			}
-		}
-		credentials, _, err := validate()
+		credentials, _, err := signin.ValidateLogin(v["email"], v["password"])
 		if err != nil {
 			return "", err
 		}
-		result, err := submit(ctx, register, credentials)
+		result, err := submit(ctx, credentials)
 		if err != nil {
 			return "", err
 		}
@@ -315,11 +301,11 @@ func (a *acpAuth) gocoderLogin(ctx context.Context, register bool, ui acp.LoginU
 	}
 	defer page.Close()
 
-	verb := "Log in to"
+	message := "Log in to " + site + " in your browser."
 	if register {
-		verb = "Create your account on"
+		message = "Create your " + site + " account in your browser, then log in on the same page."
 	}
-	if err := openLoginPage(ctx, ui, page.URL, verb+" "+site+" in your browser."); err != nil {
+	if err := openLoginPage(ctx, ui, page.URL, message); err != nil {
 		return err
 	}
 	if err := page.Wait(ctx); err != nil {

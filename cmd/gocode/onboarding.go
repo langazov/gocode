@@ -10,6 +10,7 @@ import (
 
 	"github.com/charmbracelet/x/term"
 
+	"github.com/langazov/gocode-go/internal/browser"
 	"github.com/langazov/gocode-go/internal/config"
 	"github.com/langazov/gocode-go/internal/configedit"
 	"github.com/langazov/gocode-go/internal/global"
@@ -20,7 +21,7 @@ import (
 	"github.com/langazov/gocode-go/internal/tui/theme"
 )
 
-// maybeOnboard offers to register or log in to gocoder.org the first time
+// maybeOnboard offers to create an account on, or log in to, gocoder.org the first time
 // gocode starts, which is defined as "no global config file exists yet".
 //
 // It runs before the TUI takes over the terminal, and only when a person is
@@ -78,12 +79,14 @@ func runSignIn(ctx context.Context, client *gocoder.Client, start signin.Screen,
 	outcome, err := signin.Run(ctx, signin.Options{
 		Theme: theme.Resolve(name),
 		// Nothing chosen anywhere: follow the terminal's background.
-		AutoTheme: configured == "" && name == "gocode-dark",
-		Site:      displayHost(client.BaseURL),
-		Start:     start,
-		AllowSkip: start == signin.ScreenMenu,
-		Notice:    notice,
-		Submit:    submitter(client, func(o sync.RestoreOutcome) { restore = o }),
+		AutoTheme:   configured == "" && name == "gocode-dark",
+		Site:        displayHost(client.BaseURL),
+		SignupURL:   client.SignupURL(),
+		OpenBrowser: browser.Open,
+		Start:       start,
+		AllowSkip:   start == signin.ScreenMenu,
+		Notice:      notice,
+		Submit:      submitter(client, func(o sync.RestoreOutcome) { restore = o }),
 	})
 	if err == nil && outcome.Status == signin.StatusSignedIn {
 		reportRestore(restore)
@@ -91,19 +94,14 @@ func runSignIn(ctx context.Context, client *gocoder.Client, start signin.Screen,
 	return outcome, err
 }
 
-// submitter is the sign-in screen's one side effect: register or log in,
-// trade the short-lived session for an API key, store it, and — because the
-// password is in hand only here — derive the settings-sync key and restore
-// the account's synced settings onto this machine.
-func submitter(client *gocoder.Client, onRestore func(sync.RestoreOutcome)) func(context.Context, bool, signin.Credentials) (signin.Result, error) {
-	return func(ctx context.Context, register bool, c signin.Credentials) (signin.Result, error) {
-		var session *gocoder.Session
-		var err error
-		if register {
-			session, err = client.Register(ctx, c.Email, c.Password, c.DisplayName)
-		} else {
-			session, err = client.Login(ctx, c.Email, c.Password)
-		}
+// submitter is the sign-in screen's one side effect: log in, trade the
+// short-lived session for an API key, store it, and — because the password
+// is in hand only here — derive the settings-sync key and restore the
+// account's synced settings onto this machine. (Accounts are created on the
+// website; see gocoder.Client.SignupURL.)
+func submitter(client *gocoder.Client, onRestore func(sync.RestoreOutcome)) func(context.Context, signin.Credentials) (signin.Result, error) {
+	return func(ctx context.Context, c signin.Credentials) (signin.Result, error) {
+		session, err := client.Login(ctx, c.Email, c.Password)
 		if err != nil {
 			return signin.Result{}, describeGocoderErr(client, err)
 		}

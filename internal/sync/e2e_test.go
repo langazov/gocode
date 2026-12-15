@@ -1,10 +1,12 @@
 package sync
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
@@ -15,7 +17,8 @@ import (
 // TestE2EAgainstLocalServer runs the whole multi-machine story against a
 // local gocode_api. Skipped unless GOCODE_E2E_SYNC_URL points at one:
 //
-//	go run ./cmd/gocode_api &   # in website/backend, memory store is fine
+//	go run ./cmd/gocode_api &   # in website/backend, memory store is fine;
+//	                            # leave SIGNUP_PUZZLE off so the test can register
 //	GOCODE_E2E_SYNC_URL=http://127.0.0.1:8080 go test ./internal/sync/ -run E2E -v
 //
 // It covers: fresh-account restore (primes key only), push, a genuinely
@@ -25,6 +28,26 @@ import (
 // the same machine restoring its own doc after a state wipe (re-login), the
 // account listing both devices, and that the stored envelope decrypts with
 // the password alone.
+// registerE2E creates the test's account straight on the API. gocode itself
+// never does: people sign up on the website, where the signup puzzle is.
+func registerE2E(base, email, password string) (*gocoder.Session, error) {
+	body, _ := json.Marshal(map[string]string{"email": email, "password": password, "displayName": "E2E"})
+	res, err := http.Post(base+"/api/auth/register", "application/json", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	raw, _ := io.ReadAll(res.Body)
+	if res.StatusCode != http.StatusCreated {
+		return nil, fmt.Errorf("%s: %s", res.Status, raw)
+	}
+	var session gocoder.Session
+	if err := json.Unmarshal(raw, &session); err != nil {
+		return nil, err
+	}
+	return &session, nil
+}
+
 func TestE2EAgainstLocalServer(t *testing.T) {
 	base := os.Getenv("GOCODE_E2E_SYNC_URL")
 	if base == "" {
@@ -37,7 +60,7 @@ func TestE2EAgainstLocalServer(t *testing.T) {
 
 	client := gocoder.NewClient(base)
 	email := "e2e-" + fmt.Sprint(os.Getpid()) + "@example.com"
-	session, err := client.Register(context.Background(), email, password, "E2E")
+	session, err := registerE2E(base, email, password)
 	if err != nil {
 		t.Fatalf("register: %v", err)
 	}
