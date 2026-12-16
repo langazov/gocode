@@ -102,10 +102,13 @@ func (t *BashTool) Execute(ctx context.Context, input map[string]any) (string, e
 	// "command still running" rather than a silent hang. The killed shell's
 	// own exit races with the orphan's pipe, so the grace is not zero.
 	cmd.WaitDelay = orphanGrace
+	isolateProcessTree(cmd)
 
-	var output bytes.Buffer
-	cmd.Stdout = &output
-	cmd.Stderr = &output
+	// Stdout and stderr share one writer value, so os/exec feeds both through
+	// a single pipe and the writer needs no lock.
+	output := &cappedBuffer{limit: maxOutputBytes}
+	cmd.Stdout = output
+	cmd.Stderr = output
 	err := cmd.Run()
 	timedOut := runCtx.Err() == context.DeadlineExceeded
 	// ErrWaitDelay means the command was cancelled (a timeout, or the turn
@@ -114,11 +117,7 @@ func (t *BashTool) Execute(ctx context.Context, input map[string]any) (string, e
 	orphaned := errors.Is(err, exec.ErrWaitDelay)
 
 	text := output.String()
-	truncated := false
-	if len(text) > maxOutputBytes {
-		text = text[:maxOutputBytes]
-		truncated = true
-	}
+	truncated := output.truncated
 	if timedOut || orphaned {
 		return text, fmt.Errorf("bash: command timed out after %dms", timeoutMS)
 	}
@@ -246,3 +245,32 @@ func (t *BashTool) ExtraPermissions(input map[string]any) []tool.ExtraPermission
 	}
 	return out
 }
+
+// cappedBuffer keeps the first limit bytes written to it and discards the
+// rest, while still reporting every write as complete.
+//
+// The cap has to be applied as the output arrives. Buffering everything and
+// truncating afterwards — what this used to do — means `yes`, or a `cat` of a
+// large file, grows the buffer for the whole timeout: gigabytes held for
+// minutes, to keep 512 KiB of it. Reporting the write as complete matters
+// too: a short write would make os/exec stop copying and the child would
+// block, or die of SIGPIPE, instead of running to its own end.
+type cappedBuffer struct {
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	if room := c.limit - c.buf.Len(); room >= len(p) {
+		c.buf.Write(p)
+	} else {
+		if room > 0 {
+			c.buf.Write(p[:room])
+		}
+		c.truncated = true
+	}
+	return len(p), nil
+}
+
+func (c *cappedBuffer) String() string { return c.buf.String() }

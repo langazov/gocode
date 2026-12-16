@@ -1,10 +1,15 @@
-// gitignore.go gives Walk a git-compatible-enough understanding of
-// .gitignore and .ignore files, so a project's own build-output and
-// vendored-dependency exclusions get honored automatically instead of
-// needing to be hand-duplicated into Options.Exclude (or the rag-plugin's
-// separate defaultExclude list, which only knows a handful of directory
-// names common across ecosystems, not whatever a given project actually
-// generates).
+// Package ignore gives a directory walk a git-compatible-enough
+// understanding of .gitignore and .ignore files, so a project's own
+// build-output and vendored-dependency exclusions get honored automatically
+// instead of needing to be hand-duplicated into chunk.Options.Exclude (or the
+// rag-plugin's separate defaultExclude list, which only knows a handful of
+// directory names common across ecosystems, not whatever a given project
+// actually generates).
+//
+// It is a package of its own, with no dependency on the rest of the tree, so
+// that the two walkers that need it — chunk.Walk for indexing and the grep
+// and glob tools for searching — share one matcher without the tools having
+// to import the indexer and everything it pulls in.
 //
 // This is deliberately not a full git reimplementation:
 //   - No core.excludesFile or .git/info/exclude: locating the actual
@@ -22,7 +27,7 @@
 //     resurrect it — also matches real git, which requires every parent
 //     directory to already be un-excluded before a negated file inside it
 //     can be.
-package chunk
+package ignore
 
 import (
 	"bufio"
@@ -33,8 +38,7 @@ import (
 	"github.com/bmatcuk/doublestar/v4"
 )
 
-// ignoreFilenames are read from every directory Walk descends into (unless
-// Options.DisableGitignore is set). Both use identical syntax; .ignore is a
+// ignoreFilenames are read from every directory a walk descends into. Both use identical syntax; .ignore is a
 // git-independent convention (ripgrep, ag, and others) for excludes that
 // don't belong in the tracked .gitignore.
 var ignoreFilenames = []string{".gitignore", ".ignore"}
@@ -116,20 +120,22 @@ func isWithinDir(dir, path string) bool {
 	return strings.HasPrefix(path, dir+string(filepath.Separator))
 }
 
-// ignoreStack tracks the ignore levels active for the directory currently
-// being walked: one level per ancestor directory from the project's
-// ignore-lookup base down to whichever directory Walk is inside right now.
-type ignoreStack struct {
+// Stack tracks the ignore levels active for the directory currently being
+// walked: one level per ancestor directory from the project's ignore-lookup
+// base down to whichever directory the walk is inside right now. It carries
+// push/pop state and so belongs to exactly one walker descending in order;
+// it is not safe for concurrent use.
+type Stack struct {
 	levels []ignoreLevel
 }
 
-// newIgnoreStack seeds the stack with every ancestor from ignoreBase down to
+// New seeds the stack with every ancestor from ignoreBase down to
 // root (root's own level included, as the top of the stack), so a scoped
 // reindex — root a subdirectory of the actual project — still honors the
 // project's top-level .gitignore. ignoreBase empty (or not actually an
 // ancestor of root) means "just root," matching a whole-project walk where
 // there is no wider ancestor to consult.
-func newIgnoreStack(root, ignoreBase string) *ignoreStack {
+func New(root, ignoreBase string) *Stack {
 	if ignoreBase == "" {
 		ignoreBase = root
 	}
@@ -155,19 +161,27 @@ func newIgnoreStack(root, ignoreBase string) *ignoreStack {
 	for i, d := range dirs {
 		levels[len(dirs)-1-i] = loadIgnoreLevel(d)
 	}
-	return &ignoreStack{levels: levels}
+	return &Stack{levels: levels}
 }
 
-// ignored reports whether path (a directory or file strictly under the
+// Ignored reports whether path (a directory or file strictly under the
 // stack's current top level) should be skipped, per every active ignore
 // level from the outermost ancestor down to path's immediate parent. Rules
 // are evaluated outermost-first with the last match winning, matching git's
 // own precedence: a deeper, more specific pattern overrides a shallower one.
-func (s *ignoreStack) ignored(path string, isDir bool) bool {
+func (s *Stack) Ignored(path string, isDir bool) bool {
 	result := false
 	for _, level := range s.levels {
 		rel, err := filepath.Rel(level.dir, path)
 		if err != nil || rel == "." {
+			continue
+		}
+		if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			// path is not under this level at all (a caller asking about an
+			// ancestor of the walk root, to learn whether the root itself
+			// sits inside an ignored directory). A level only governs what
+			// is below it, and a "**/name" rule would otherwise happily
+			// match the tail of a "../name" path.
 			continue
 		}
 		rel = filepath.ToSlash(rel)
@@ -183,20 +197,20 @@ func (s *ignoreStack) ignored(path string, isDir bool) bool {
 	return result
 }
 
-// descend pops levels no longer ancestral to path (Walk backtracking out of
+// Descend pops levels no longer ancestral to path (Walk backtracking out of
 // a subtree it just finished), then reports whether path itself is ignored
 // given what remains. Call before deciding to skip a directory or file; for
-// a directory that isn't skipped, follow with push.
-func (s *ignoreStack) descend(path string, isDir bool) bool {
+// a directory that isn't skipped, follow with Push.
+func (s *Stack) Descend(path string, isDir bool) bool {
 	for len(s.levels) > 1 && !isWithinDir(s.levels[len(s.levels)-1].dir, path) {
 		s.levels = s.levels[:len(s.levels)-1]
 	}
-	return s.ignored(path, isDir)
+	return s.Ignored(path, isDir)
 }
 
-// push loads dir's own ignore file(s) so its children get matched against
-// them too. The caller must not push root itself — newIgnoreStack already
+// Push loads dir's own ignore file(s) so its children get matched against
+// them too. The caller must not push root itself — New already
 // loaded root's level as the stack's initial top.
-func (s *ignoreStack) push(dir string) {
+func (s *Stack) Push(dir string) {
 	s.levels = append(s.levels, loadIgnoreLevel(dir))
 }

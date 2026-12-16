@@ -3,10 +3,13 @@ package plugin
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/langazov/gocode-go/internal/tool"
 )
@@ -15,6 +18,10 @@ import (
 // the standard Go trick for exercising a subprocess protocol without shipping
 // a second binary or depending on an interpreter being installed.
 const helperEnv = "GOCODE_PLUGIN_HELPER"
+
+// helperModeEnv selects a way for the helper to misbehave; see the
+// hardening tests in process_hardening_test.go.
+const helperModeEnv = "GOCODE_PLUGIN_HELPER_MODE"
 
 // TestHelperPlugin is not a test: when the marker is set it is the plugin
 // process, speaking the protocol on stdin/stdout until the host closes it.
@@ -29,6 +36,7 @@ func TestHelperPlugin(t *testing.T) {
 }
 
 func serveHelperPlugin() {
+	mode := os.Getenv(helperModeEnv)
 	decoder := json.NewDecoder(os.Stdin)
 	encoder := json.NewEncoder(os.Stdout)
 	for {
@@ -53,6 +61,11 @@ func serveHelperPlugin() {
 				Options  Options `json:"options"`
 			}
 			_ = json.Unmarshal(request.Params, &params)
+			if mode == "long-stderr" {
+				// One line far past bufio.Scanner's 64KB limit, then an
+				// ordinary one that must still be drained.
+				fmt.Fprintf(os.Stderr, "%s\nafter-long-line\n", strings.Repeat("x", 300*1024))
+			}
 			// Echo the configured greeting back through the tool, proving the
 			// options bag survived the handshake.
 			greeting, _ := params.Options["greeting"].(string)
@@ -69,7 +82,23 @@ func serveHelperPlugin() {
 					}},
 				},
 			})
+			if mode == "stop-reading" {
+				// Introduce itself, then never read stdin again: the next
+				// request larger than the pipe buffer blocks the host's write.
+				time.Sleep(time.Hour)
+			}
 		case "hook":
+			if mode == "hang-hooks" {
+				// Alive, reading, and never answering: the hung plugin the
+				// circuit breaker exists for.
+				continue
+			}
+			if mode == "noisy-stdout" {
+				// A stray print and a message of the wrong shape, ahead of
+				// the real response.
+				fmt.Fprintln(os.Stdout, "debug: handling a hook")
+				fmt.Fprintln(os.Stdout, `{"jsonrpc":"2.0","id":"not-a-number"}`)
+			}
 			var params struct {
 				Name   string          `json:"name"`
 				Input  ChatInput       `json:"input"`

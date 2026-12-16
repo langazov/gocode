@@ -171,7 +171,7 @@ func (a *App) sessionUsage() footerUsage {
 		if a.timeline[i].Type != "assistant" {
 			continue
 		}
-		data, err := client.DecodeAssistant(a.timeline[i].Data)
+		data, err := decodeAssistant(a.timeline[i].Data)
 		if err != nil || data.Tokens == nil || data.Tokens.Output <= 0 {
 			continue
 		}
@@ -314,7 +314,7 @@ func (a *App) footerNotice() string {
 		if a.timeline[i].Type != "assistant" {
 			continue
 		}
-		data, err := client.DecodeAssistant(a.timeline[i].Data)
+		data, err := decodeAssistant(a.timeline[i].Data)
 		if err != nil {
 			continue
 		}
@@ -689,7 +689,7 @@ func (a *App) sidebarContext() sidebarContextState {
 		if a.timeline[i].Type != "assistant" {
 			continue
 		}
-		data, err := client.DecodeAssistant(a.timeline[i].Data)
+		data, err := decodeAssistant(a.timeline[i].Data)
 		if err != nil || data.Tokens == nil || data.Tokens.Output <= 0 {
 			continue
 		}

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	"github.com/langazov/gocode-go/internal/db"
 	"github.com/langazov/gocode-go/internal/id"
@@ -66,15 +67,26 @@ type PublishOptions struct {
 }
 
 type subscriber struct {
-	ch     chan Payload
-	active bool
+	ch chan Payload
+	// dropped counts events notify could not deliver because ch was full.
+	dropped atomic.Uint64
 }
 
 type Bus struct {
 	db *db.DB
 
-	mu          sync.Mutex
-	projectors  map[string][]Projector
+	mu         sync.Mutex
+	projectors map[string][]Projector
+
+	// subMu guards the two notification lists, separately from mu. mu is
+	// held across a whole durable commit — including the seconds a commit
+	// can spend waiting out another process's write lock — and notify runs
+	// for every live event, streamed deltas included. Sharing one mutex made
+	// each delta of one session wait behind any other session's commit.
+	//
+	// Both slices are copy-on-write: writers replace them, so notify can
+	// read them under the lock and use them after releasing it.
+	subMu       sync.Mutex
 	listeners   []func(Payload)
 	subscribers []*subscriber
 }
@@ -96,28 +108,57 @@ func (b *Bus) Project(def Definition, projector Projector) {
 
 // Listen registers an in-memory listener invoked after a successful commit.
 func (b *Bus) Listen(listener func(Payload)) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.listeners = append(b.listeners, listener)
+	b.subMu.Lock()
+	defer b.subMu.Unlock()
+	next := make([]func(Payload), len(b.listeners), len(b.listeners)+1)
+	copy(next, b.listeners)
+	b.listeners = append(next, listener)
 }
 
 // Subscribe returns a buffered channel of committed events plus an
 // unsubscribe function. Delivery is best-effort: events are dropped when the
 // subscriber's buffer is full, matching the bounded-subscription behavior.
 func (b *Bus) Subscribe(buffer int) (<-chan Payload, func()) {
+	events, _, unsubscribe := b.SubscribeCounted(buffer)
+	return events, unsubscribe
+}
+
+// SubscribeCounted is Subscribe plus a running count of the events this
+// subscriber lost to a full buffer. A consumer that relays events to something
+// holding derived state — the HTTP event stream — compares the count between
+// deliveries and tells its peer to resynchronize when it moved; without it a
+// drop is invisible and the peer's state is silently stale.
+//
+// unsubscribe removes the subscriber from the bus. It used to only mark it
+// inactive, so a long-running server kept one buffered channel, and whatever
+// payloads were parked in it, for every event-stream connection it had ever
+// served.
+func (b *Bus) SubscribeCounted(buffer int) (events <-chan Payload, dropped func() uint64, unsubscribe func()) {
 	if buffer <= 0 {
 		buffer = 256
 	}
-	sub := &subscriber{ch: make(chan Payload, buffer), active: true}
-	b.mu.Lock()
-	b.subscribers = append(b.subscribers, sub)
-	b.mu.Unlock()
-	unsubscribe := func() {
-		b.mu.Lock()
-		sub.active = false
-		b.mu.Unlock()
+	sub := &subscriber{ch: make(chan Payload, buffer)}
+	b.subMu.Lock()
+	// Copy-on-write: notify reads the slice without copying it, so the
+	// backing array a reader may be ranging over is never modified.
+	next := make([]*subscriber, len(b.subscribers), len(b.subscribers)+1)
+	copy(next, b.subscribers)
+	b.subscribers = append(next, sub)
+	b.subMu.Unlock()
+	unsubscribe = func() {
+		b.subMu.Lock()
+		defer b.subMu.Unlock()
+		for i, existing := range b.subscribers {
+			if existing != sub {
+				continue
+			}
+			next := make([]*subscriber, 0, len(b.subscribers)-1)
+			next = append(next, b.subscribers[:i]...)
+			b.subscribers = append(next, b.subscribers[i+1:]...)
+			return
+		}
 	}
-	return sub.ch, unsubscribe
+	return sub.ch, sub.dropped.Load, unsubscribe
 }
 
 // LatestSequence returns the latest durable sequence for an aggregate, or -1.
@@ -158,6 +199,17 @@ func (b *Bus) Publish(ctx context.Context, def Definition, data map[string]any, 
 	}
 	b.notify(payload)
 	return payload, nil
+}
+
+// Apply runs the projectors registered for a live definition without
+// notifying anyone: a projection write that is not an event. The runner uses
+// it to store streamed text at its own pace, separately from the delta events
+// interfaces render from — see internal/session/runner_deltas.go.
+func (b *Bus) Apply(ctx context.Context, def Definition, data map[string]any) error {
+	if def.Durable != nil {
+		return fmt.Errorf("%w: Apply is for live definitions, %s is durable", ErrInvalidDurable, def.Type)
+	}
+	return b.runLiveProjectors(ctx, def, Payload{Type: def.Type, Data: data})
 }
 
 // runLiveProjectors executes projectors registered for a non-durable (live)
@@ -434,16 +486,9 @@ func (b *Bus) Claim(ctx context.Context, aggregateID, ownerID string) error {
 }
 
 func (b *Bus) notify(payload Payload) {
-	b.mu.Lock()
-	listeners := make([]func(Payload), len(b.listeners))
-	copy(listeners, b.listeners)
-	subscribers := make([]*subscriber, 0, len(b.subscribers))
-	for _, sub := range b.subscribers {
-		if sub.active {
-			subscribers = append(subscribers, sub)
-		}
-	}
-	b.mu.Unlock()
+	b.subMu.Lock()
+	listeners, subscribers := b.listeners, b.subscribers
+	b.subMu.Unlock()
 	for _, listener := range listeners {
 		listener(payload)
 	}
@@ -451,6 +496,7 @@ func (b *Bus) notify(payload Payload) {
 		select {
 		case sub.ch <- payload:
 		default:
+			sub.dropped.Add(1)
 		}
 	}
 }

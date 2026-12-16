@@ -23,7 +23,7 @@ func newFakeService(t *testing.T, directory string, extensions []string) *Servic
 	service := &Service{
 		directory: normalizePath(directory),
 		clients:   map[string]*Client{},
-		broken:    map[string]bool{},
+		broken:    map[string]*brokenState{},
 		spawning:  map[string]*sync.WaitGroup{},
 		enabled:   true,
 		servers: []Server{{
@@ -190,7 +190,7 @@ func TestBrokenServerIsNotRetried(t *testing.T) {
 	service := &Service{
 		directory: normalizePath(dir),
 		clients:   map[string]*Client{},
-		broken:    map[string]bool{},
+		broken:    map[string]*brokenState{},
 		spawning:  map[string]*sync.WaitGroup{},
 		enabled:   true,
 		servers: []Server{{
@@ -563,7 +563,7 @@ func TestDiagnoseExplainsMissingBinary(t *testing.T) {
 	service := &Service{
 		directory: normalizePath(dir),
 		clients:   map[string]*Client{},
-		broken:    map[string]bool{},
+		broken:    map[string]*brokenState{},
 		spawning:  map[string]*sync.WaitGroup{},
 		enabled:   true,
 		servers: []Server{

@@ -1,9 +1,10 @@
 package builtins
 
 import (
-	"bufio"
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -26,7 +27,7 @@ func NewGrepTool(resolver Resolver) *GrepTool {
 func (t *GrepTool) Name() string { return "grep" }
 
 func (t *GrepTool) Description() string {
-	return "Search file contents by regular expression within the working directory."
+	return "Search file contents by regular expression within the working directory. Files excluded by .gitignore and dependency directories such as node_modules are skipped unless the path or include names them."
 }
 
 func (t *GrepTool) InputSchema() map[string]any {
@@ -65,6 +66,9 @@ func (t *GrepTool) Execute(ctx context.Context, input map[string]any) (string, e
 	}
 	include := stringArg(input, "include")
 	limit := intArg(input, "limit", defaultGrepLimit)
+	if limit < 1 {
+		limit = defaultGrepLimit
+	}
 	base := t.resolver.Root
 	if sub := stringArg(input, "path"); sub != "" {
 		resolved, resolveErr := t.resolver.ResolveCtx(ctx, sub)
@@ -73,8 +77,11 @@ func (t *GrepTool) Execute(ctx context.Context, input map[string]any) (string, e
 		}
 		base = resolved
 	}
-	matches, err := grepFiles(base, expr, include, limit)
+	matches, err := grepFiles(ctx, t.resolver.Root, base, expr, include, limit)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", ctxErr
+		}
 		return "", fmt.Errorf("Unable to search for %s", pattern)
 	}
 	if len(matches) == 0 {
@@ -89,30 +96,14 @@ type grepMatch struct {
 	text string
 }
 
-func grepFiles(base string, expr *regexp.Regexp, include string, limit int) ([]grepMatch, error) {
-	root := filepath.Clean(base)
+// grepFiles searches the files under base. projectRoot is the working
+// directory, where ignore files apply from.
+func grepFiles(ctx context.Context, projectRoot, base string, expr *regexp.Regexp, include string, limit int) ([]grepMatch, error) {
 	var matches []grepMatch
-	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			if entry != nil && entry.IsDir() {
-				return fs.SkipDir
-			}
-			return nil
-		}
+	err := walkSearchTree(ctx, projectRoot, base, []string{include}, func(path, relative string, entry fs.DirEntry) error {
 		if len(matches) >= limit {
 			return fs.SkipAll
 		}
-		if entry.IsDir() {
-			if entry.Name() == ".git" && path != root {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		relative, relErr := filepath.Rel(root, path)
-		if relErr != nil {
-			return nil
-		}
-		relative = filepath.ToSlash(relative)
 		if include != "" {
 			name := filepath.ToSlash(entry.Name())
 			nameMatch, nameErr := doublestar.Match(include, name)
@@ -121,9 +112,16 @@ func grepFiles(base string, expr *regexp.Regexp, include string, limit int) ([]g
 				return nil
 			}
 		}
-		fileMatches, grepErr := grepFile(path, relative, expr, limit-len(matches))
-		if grepErr != nil {
+		if !entry.Type().IsRegular() && entry.Type()&fs.ModeSymlink == 0 {
+			// A FIFO or device has no end to read to; opening one would
+			// block the walk for good.
 			return nil
+		}
+		fileMatches, grepErr := grepFile(ctx, path, relative, expr, limit-len(matches))
+		if grepErr != nil {
+			// A cancelled search stops; any other failure is one unreadable
+			// file and the search goes on without it.
+			return ctx.Err()
 		}
 		matches = append(matches, fileMatches...)
 		return nil
@@ -134,34 +132,50 @@ func grepFiles(base string, expr *regexp.Regexp, include string, limit int) ([]g
 	return matches, nil
 }
 
-func grepFile(path, relative string, expr *regexp.Regexp, limit int) ([]grepMatch, error) {
+// maxGrepLineBytes is how much of one line is held and matched. A longer line
+// (a minified bundle, a data file on a single line) is matched on this much
+// of it rather than costing the whole file its place in the results.
+const maxGrepLineBytes = 4 * 1024 * 1024
+
+func grepFile(ctx context.Context, path, relative string, expr *regexp.Regexp, limit int) ([]grepMatch, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer file.Close()
-	scanner := bufio.NewScanner(file)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	lines := newLineReader(file, maxGrepLineBytes)
 	var matches []grepMatch
 	line := 0
-	for scanner.Scan() {
+	for {
+		text, _, err := lines.next()
+		if err == io.EOF {
+			return matches, nil
+		}
+		if err != nil {
+			return nil, err
+		}
 		line++
-		text := scanner.Text()
-		if strings.ContainsRune(text, 0) {
+		if line%1024 == 0 {
+			// One file can be most of the search (a multi-gigabyte log), so
+			// the walk's per-entry check alone would not make it stoppable.
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+		}
+		if bytes.IndexByte(text, 0) != -1 {
 			return nil, nil
 		}
-		if expr.MatchString(text) {
-			preview := text
-			if len(preview) > 240 {
-				preview = preview[:240] + "..."
+		if expr.Match(text) {
+			preview := string(text[:min(len(text), 240)])
+			if len(text) > 240 {
+				preview += "..."
 			}
 			matches = append(matches, grepMatch{path: relative, line: line, text: preview})
 			if len(matches) >= limit {
-				break
+				return matches, nil
 			}
 		}
 	}
-	return matches, scanner.Err()
 }
 
 func formatGrepOutput(matches []grepMatch) string {

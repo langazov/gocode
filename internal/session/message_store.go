@@ -17,7 +17,10 @@ type StoredMessage struct {
 	Type        string
 	Seq         int
 	TimeCreated int64
-	Data        json.RawMessage
+	TimeUpdated int64
+	// Data is nil only in the result of ListSince, for a row that has not
+	// changed since the caller's cutoff.
+	Data json.RawMessage
 }
 
 type MessageStore struct {
@@ -59,9 +62,13 @@ func (s *MessageStore) NextSeq(ctx context.Context, sessionID string) (int, erro
 
 // List returns projected messages in sequence order.
 func (s *MessageStore) List(ctx context.Context, sessionID string) ([]StoredMessage, error) {
-	rows, err := s.db.Query(ctx, `
-		SELECT id, session_id, type, seq, data, time_created
+	return s.query(ctx, `
+		SELECT id, session_id, type, seq, data, time_created, time_updated
 		FROM session_message WHERE session_id = ? ORDER BY seq ASC`, sessionID)
+}
+
+func (s *MessageStore) query(ctx context.Context, query string, args ...any) ([]StoredMessage, error) {
+	rows, err := s.db.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -69,34 +76,68 @@ func (s *MessageStore) List(ctx context.Context, sessionID string) ([]StoredMess
 	var result []StoredMessage
 	for rows.Next() {
 		var message StoredMessage
-		var data string
-		if err := rows.Scan(&message.ID, &message.SessionID, &message.Type, &message.Seq, &data, &message.TimeCreated); err != nil {
+		// Scanned as bytes: database/sql copies the column once into the
+		// slice, where scanning a string and converting copied it twice —
+		// and a row here can be a megabyte of tool output.
+		var data []byte
+		if err := rows.Scan(&message.ID, &message.SessionID, &message.Type, &message.Seq, &data, &message.TimeCreated, &message.TimeUpdated); err != nil {
 			return nil, err
 		}
-		message.Data = json.RawMessage(data)
+		if data != nil {
+			message.Data = json.RawMessage(data)
+		}
 		result = append(result, message)
 	}
 	return result, rows.Err()
 }
 
+// ListSince returns every message of the session in sequence order, with Data
+// loaded only for rows updated at or after since (a time_updated value, in
+// milliseconds). The rest come back with nil Data: enough for a caller that
+// already holds them to know they still exist, in what order, unchanged.
+//
+// This is what lets an interface refresh a long timeline after each tool call
+// without the server reading, and the wire carrying, megabytes of history
+// that did not change. The comparison is inclusive so that two updates inside
+// one millisecond are both seen.
+func (s *MessageStore) ListSince(ctx context.Context, sessionID string, since int64) ([]StoredMessage, error) {
+	return s.query(ctx, `
+		SELECT id, session_id, type, seq,
+		       CASE WHEN time_updated >= ?2 THEN data END,
+		       time_created, time_updated
+		FROM session_message WHERE session_id = ?1 ORDER BY seq ASC`, sessionID, since)
+}
+
 // ListForRunner returns the history the model should see: when a compaction
 // message exists, only the latest compaction and the messages after it are
 // returned; otherwise the full history. Messages are ordered by sequence.
+//
+// The cut is made in SQL. It used to load every row of the session and slice
+// in Go, so compacting a long session never made this read any cheaper — and
+// the runner makes it on every step.
 func (s *MessageStore) ListForRunner(ctx context.Context, sessionID string) ([]StoredMessage, error) {
-	all, err := s.List(ctx, sessionID)
-	if err != nil {
-		return nil, err
-	}
-	latest := -1
-	for i := range all {
-		if all[i].Type == "compaction" {
-			latest = i
-		}
-	}
-	if latest < 0 {
-		return all, nil
-	}
-	return all[latest:], nil
+	return s.query(ctx, `
+		SELECT id, session_id, type, seq, data, time_created, time_updated
+		FROM session_message
+		WHERE session_id = ?1
+		  AND seq >= COALESCE((
+			SELECT MAX(seq) FROM session_message
+			WHERE session_id = ?1 AND type = 'compaction'), 0)
+		ORDER BY seq ASC`, sessionID)
+}
+
+// ListUnsettledAssistants returns the assistant messages that may hold a tool
+// call still marked pending or running. The match is textual, so it can
+// return a message that merely quotes those words; callers decode and check.
+// What it saves is loading and decoding every message of the session to find
+// the handful — usually none — that an interrupted turn left behind.
+func (s *MessageStore) ListUnsettledAssistants(ctx context.Context, sessionID string) ([]StoredMessage, error) {
+	return s.query(ctx, `
+		SELECT id, session_id, type, seq, data, time_created, time_updated
+		FROM session_message
+		WHERE session_id = ? AND type = 'assistant'
+		  AND (instr(data, '"pending"') > 0 OR instr(data, '"running"') > 0)
+		ORDER BY seq ASC`, sessionID)
 }
 
 // Get returns one projected message by ID.

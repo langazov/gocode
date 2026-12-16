@@ -23,6 +23,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
+
+	"github.com/langazov/gocode-go/internal/global"
 )
 
 // Error codes from the JSON-RPC 2.0 spec that this package produces.
@@ -40,6 +43,10 @@ const (
 
 // ErrClosed is returned by Call once the connection has been shut down.
 var ErrClosed = errors.New("jsonrpc: connection closed")
+
+// ErrWriteTimeout is the reason a connection shuts down when a write to the
+// peer stays blocked past the limit set with SetWriteTimeout.
+var ErrWriteTimeout = errors.New("jsonrpc: write to peer timed out")
 
 // RPCError is a JSON-RPC error object, returned by Call when the remote side
 // answers with an error instead of a result.
@@ -129,6 +136,14 @@ type Conn struct {
 	stop context.CancelFunc
 
 	writeMu sync.Mutex
+	// writeTimeout bounds one write to the peer; zero means unbounded. See
+	// SetWriteTimeout.
+	writeTimeout time.Duration
+
+	// done is closed by Shutdown, so an owner can notice a connection that
+	// died on its own (the peer exited, a write timed out) rather than only
+	// finding out on its next call.
+	done chan struct{}
 
 	mu       sync.Mutex
 	nextID   int64
@@ -185,6 +200,7 @@ func NewConn(w io.WriteCloser, r io.Reader) *Conn {
 		reader:   bufio.NewReaderSize(r, 64*1024),
 		ctx:      ctx,
 		stop:     stop,
+		done:     make(chan struct{}),
 		pending:  map[int64]chan rpcResponse{},
 		handlers: map[string]HandlerFunc{},
 		ctxFuncs: map[string]ContextHandlerFunc{},
@@ -246,6 +262,29 @@ func (c *Conn) SetDrainOnEOF(onEOF func()) {
 	defer c.mu.Unlock()
 	c.drainOnEOF, c.onEOF = true, onEOF
 }
+
+// SetWriteTimeout bounds how long one write to the peer may stay blocked.
+// Call it before Listen.
+//
+// A pipe write blocks once the pipe's buffer is full, and it stays blocked for
+// as long as the peer does not read: a child process that has wedged, or one
+// that stopped draining its stdin, holds the writer — and every later writer
+// queued behind it on the write lock — forever. Nothing can resume a frame
+// that was abandoned half-written, so the only recovery is to give up on the
+// connection: when the limit passes, the connection is shut down with
+// ErrWriteTimeout, which closes the write end and releases the blocked write.
+//
+// It is off by default because the right limit depends on the peer: a child
+// language server that does not read for half a minute is broken, while an
+// editor on the other end of ACP stdio may legitimately be slow.
+func (c *Conn) SetWriteTimeout(timeout time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.writeTimeout = timeout
+}
+
+// Done is closed once the connection has shut down, for whatever reason.
+func (c *Conn) Done() <-chan struct{} { return c.done }
 
 // SetMissingMethod registers the fallback for unhandled requests. Call it
 // before Listen.
@@ -476,6 +515,14 @@ func (c *Conn) run(fn func()) {
 	c.running.Add(1)
 	tracked := func() {
 		defer c.running.Done()
+		// A handler is the embedder's code run on the peer's input. One that
+		// panics loses its own message; it must not take the connection's
+		// process with it.
+		defer func() {
+			if r := recover(); r != nil {
+				_ = global.PanicError("jsonrpc handler", r)
+			}
+		}()
 		fn()
 	}
 	if !c.ordered {
@@ -649,20 +696,42 @@ func (c *Conn) Call(ctx context.Context, method string, params any, out any) err
 		c.forget(id)
 		return err
 	}
-	if err := c.write(payload); err != nil {
+	// The write happens off this goroutine whenever the context can end, so
+	// that it can: a peer that stopped reading blocks the write indefinitely,
+	// and a caller whose deadline has passed must get its error back rather
+	// than wait behind a full pipe. The write itself is left to finish (or to
+	// hit the write timeout) — abandoning a frame midway would corrupt the
+	// stream for every later message.
+	written := make(chan error, 1)
+	if ctx.Done() == nil {
+		written <- c.write(payload)
+	} else {
+		go func() { written <- c.write(payload) }()
+	}
+
+	select {
+	case err := <-written:
+		if err != nil {
+			c.forget(id)
+			return err
+		}
+	case <-ctx.Done():
 		c.forget(id)
-		return err
+		// The request may still reach the peer once the write gets through,
+		// so the cancellation has to follow it — from the background, since
+		// it queues behind the same blocked write.
+		go func() {
+			if err := <-written; err == nil {
+				c.cancelRequest(id)
+			}
+		}()
+		return ctx.Err()
 	}
 
 	select {
 	case <-ctx.Done():
 		c.forget(id)
-		c.mu.Lock()
-		method, param := c.cancelMethod, c.cancelParam
-		c.mu.Unlock()
-		if method != "" {
-			_ = c.Notify(method, map[string]any{param: id})
-		}
+		c.cancelRequest(id)
 		return ctx.Err()
 	case response := <-ch:
 		if response.Error != nil {
@@ -672,6 +741,17 @@ func (c *Conn) Call(ctx context.Context, method string, params any, out any) err
 			return nil
 		}
 		return json.Unmarshal(response.Result, out)
+	}
+}
+
+// cancelRequest tells the peer to stop working on a request this side has
+// given up on, when the protocol has a notification for that.
+func (c *Conn) cancelRequest(id int64) {
+	c.mu.Lock()
+	method, param := c.cancelMethod, c.cancelParam
+	c.mu.Unlock()
+	if method != "" {
+		_ = c.Notify(method, map[string]any{param: id})
 	}
 }
 
@@ -696,8 +776,35 @@ func rawID(id int64) *json.RawMessage {
 }
 
 func (c *Conn) write(payload []byte) error {
+	c.mu.Lock()
+	timeout := c.writeTimeout
+	c.mu.Unlock()
+
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	if timeout > 0 {
+		// Armed once the lock is held, so each write gets the full limit to
+		// itself; writers queued behind a stuck one are released by the same
+		// shutdown, because it closes the writer under them. Shutdown must
+		// therefore never need writeMu.
+		watchdog := time.AfterFunc(timeout, func() { c.Shutdown(ErrWriteTimeout) })
+		defer watchdog.Stop()
+	}
+	err := c.writeFrame(payload)
+	if err != nil {
+		// A write cut short by Shutdown fails with whatever the closed pipe
+		// reports; the reason the connection went away is the useful error.
+		c.mu.Lock()
+		closed, closeErr := c.closed, c.closeErr
+		c.mu.Unlock()
+		if closed && closeErr != nil {
+			return closeErr
+		}
+	}
+	return err
+}
+
+func (c *Conn) writeFrame(payload []byte) error {
 	if c.lines {
 		line := make([]byte, 0, len(payload)+1)
 		line = append(append(line, payload...), '\n')
@@ -710,6 +817,14 @@ func (c *Conn) write(payload []byte) error {
 	_, err := c.writer.Write(payload)
 	return err
 }
+
+// maxMessageBytes caps one framed message. The length is the peer's claim and
+// sizes the read buffer before a byte of the body arrives, so an unchecked
+// one — a buggy language server, a corrupted stream that happens to parse as
+// a header — is a multi-gigabyte allocation or a makeslice panic on the read
+// goroutine. Nothing legitimate comes close: the largest real payloads are
+// whole-file texts and workspace symbol dumps, a few megabytes.
+const maxMessageBytes = 256 << 20
 
 // readMessage reads one base-protocol frame.
 func (c *Conn) readMessage() ([]byte, error) {
@@ -747,6 +862,9 @@ func (c *Conn) readMessage() ([]byte, error) {
 	if length < 0 {
 		return nil, errors.New("jsonrpc: message had no Content-Length header")
 	}
+	if length > maxMessageBytes {
+		return nil, fmt.Errorf("jsonrpc: Content-Length %d exceeds the %d byte limit", length, maxMessageBytes)
+	}
 	payload := make([]byte, length)
 	if _, err := io.ReadFull(c.reader, payload); err != nil {
 		return nil, err
@@ -764,6 +882,7 @@ func (c *Conn) Shutdown(err error) {
 	}
 	c.closed, c.closeErr = true, err
 	c.stop()
+	close(c.done)
 	c.mu.Unlock()
 	// An ordered-dispatch worker parked on an empty inbox only learns the
 	// connection is gone by being woken.

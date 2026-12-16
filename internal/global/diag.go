@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sync"
 	"time"
 )
@@ -43,4 +44,20 @@ func LogBackground(format string, args ...any) {
 	}
 	defer file.Close()
 	_, _ = file.WriteString(line)
+}
+
+// PanicError turns a recovered panic value into an error and records the
+// stack in the log file. Goroutines that run foreign or model-driven code — a
+// tool, a provider stream parser, a projector — recover with it at their
+// root, so one bad input fails that unit of work instead of killing the
+// process and leaving the TUI's terminal in raw mode.
+//
+//	defer func() {
+//		if r := recover(); r != nil {
+//			err = global.PanicError("tool bash", r)
+//		}
+//	}()
+func PanicError(where string, recovered any) error {
+	LogBackground("panic in %s: %v\n%s", where, recovered, debug.Stack())
+	return fmt.Errorf("internal error in %s: panic: %v", where, recovered)
 }

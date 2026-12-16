@@ -318,6 +318,32 @@ func (r *Runner) runTurn(runCtx context.Context, sessionID string, promotion Del
 			}
 			return turnResult{}, settleWith
 		}
+		var busy *providerBusyError
+		if errors.As(err, &busy) {
+			hold.busyRetries++
+			global.LogBackground("session %s: provider busy (%v), attempt %d of %d",
+				sessionID, busy.cause, hold.busyRetries, busyRetryAttempts+1)
+			if hold.busyRetries <= busyRetryAttempts {
+				if err := r.discardStep(ctx, sessionID, busy.assistantMessageID); err != nil {
+					return turnResult{}, err
+				}
+				delay := busyRetryDelay(hold.busyRetries)
+				r.publishWaiting(ctx, sessionID, busy.cause, delay)
+				if err := sleepCtx(runCtx, delay); err != nil {
+					// The run ended mid-wait: settle what stopped it.
+					if err := r.failTurn(ctx, runCtx, sessionID, busy.assistantMessageID, err); err != nil {
+						return turnResult{}, err
+					}
+					return turnResult{}, err
+				}
+				continue
+			}
+			// Out of attempts: settle the provider's own error.
+			if err := r.failTurn(ctx, runCtx, sessionID, busy.assistantMessageID, busy.cause); err != nil {
+				return turnResult{}, err
+			}
+			return turnResult{}, busy.cause
+		}
 		var empty *emptyCompletionError
 		if errors.As(err, &empty) {
 			hold.emptyRetries++
@@ -506,12 +532,17 @@ func (r *Runner) runTurnAttempt(runCtx context.Context, sessionID string, step i
 		}
 	}
 	r.applyToolDefinitions(ctx, tools)
-	if err := r.compactIfNeeded(ctx, runCtx, sessionID, resolved, tools); err != nil {
-		return turnResult{}, err
-	}
-	messages, err := r.Messages.ListForRunner(ctx, sessionID)
+	// compactIfNeeded hands back the history it sized, when that is still
+	// the history: one read of the session per step instead of two.
+	messages, err := r.compactIfNeeded(ctx, runCtx, sessionID, resolved, tools)
 	if err != nil {
 		return turnResult{}, err
+	}
+	if messages == nil {
+		messages, err = r.Messages.ListForRunner(ctx, sessionID)
+		if err != nil {
+			return turnResult{}, err
+		}
 	}
 	llmMessages, err := ToLLMMessages(messages, resolved.Model)
 	if err != nil {
@@ -632,6 +663,14 @@ func (r *Runner) runTurnAttempt(runCtx context.Context, sessionID string, step i
 	watchLinkLoss(streamCtx, func() { cancelStream(errLinkDown) })
 	go func() {
 		defer close(events)
+		// A provider parser fed a malformed frame must fail the step, not the
+		// process. Registered after close(events), so it runs first and
+		// streamErr is set before the turn loop reads it.
+		defer func() {
+			if rec := recover(); rec != nil {
+				streamErr = global.PanicError("provider stream", rec)
+			}
+		}()
 		streamErr = r.Provider.Stream(streamCtx, request, func(streamEvent llm.StreamEvent) {
 			select {
 			case events <- streamEvent:
@@ -676,12 +715,19 @@ func (r *Runner) runTurnAttempt(runCtx context.Context, sessionID string, step i
 	}
 	// The turn is over once the stream has closed AND every dispatched tool
 	// has reported back — the Go analogue of FiberSet.awaitEmpty.
+	// Streamed text is batched on its way to the bus; see runner_deltas.go.
+	deltas := newDeltaCoalescer(r.Bus, sessionID)
+	defer deltas.stopTimer()
 turnLoop:
 	for events != nil || inflight > 0 {
 		select {
 		case <-abandon:
 			abandoned = true
 			break turnLoop
+		case <-deltas.C:
+			if err := deltas.publish(ctx); err != nil && providerErr == nil {
+				providerErr = err
+			}
 		case streamEvent, ok := <-events:
 			if !ok {
 				events = nil
@@ -701,13 +747,7 @@ turnLoop:
 					continue
 				}
 				text.WriteString(streamEvent.Text)
-				if _, err := r.Bus.Publish(ctx, TextDelta, map[string]any{
-					"sessionID":          sessionID,
-					"timestamp":          nowMillis(),
-					"assistantMessageID": assistantMessageID,
-					"textID":             textID,
-					"delta":              streamEvent.Text,
-				}, event.PublishOptions{}); err != nil {
+				if err := deltas.add(ctx, &deltas.text, assistantMessageID, textID, streamEvent.Text); err != nil {
 					providerErr = err
 					continue
 				}
@@ -721,13 +761,7 @@ turnLoop:
 					continue
 				}
 				reasoning.WriteString(streamEvent.Text)
-				if _, err := r.Bus.Publish(ctx, ReasoningDelta, map[string]any{
-					"sessionID":          sessionID,
-					"timestamp":          nowMillis(),
-					"assistantMessageID": assistantMessageID,
-					"reasoningID":        reasoningID,
-					"delta":              streamEvent.Text,
-				}, event.PublishOptions{}); err != nil {
+				if err := deltas.add(ctx, &deltas.reasoning, assistantMessageID, reasoningID, streamEvent.Text); err != nil {
 					providerErr = err
 					continue
 				}
@@ -737,6 +771,14 @@ turnLoop:
 					continue
 				}
 				call := *streamEvent.ToolCall
+				// Text the model wrote before the call must reach listeners
+				// before the call does: a client that renders the stream in
+				// order (ACP) would otherwise show the sentence's tail after
+				// the tool it introduces.
+				if err := deltas.publish(ctx); err != nil {
+					providerErr = err
+					continue
+				}
 				// Published in stream order. projectToolCalled appends to the
 				// assistant message content, so this ordering is what fixes
 				// the timeline layout; settlements may land in any order.
@@ -805,10 +847,19 @@ turnLoop:
 			if errors.Is(settled.err, permission.ErrDeclined) {
 				declined = true
 			}
+			if err := deltas.publish(ctx); err != nil && providerErr == nil {
+				providerErr = err
+			}
 			if err := r.publishSettlement(ctx, sessionID, assistantMessageID, settled); err != nil && providerErr == nil {
 				providerErr = err
 			}
 		}
+	}
+	// Whatever text is still batched goes out now, before any event that
+	// settles the step — on the failure and abandon paths too, which publish
+	// no ended event to carry it.
+	if err := deltas.flush(ctx); err != nil && providerErr == nil {
+		providerErr = err
 	}
 	// Abandoned, not settled: the run was interrupted and at least one tool
 	// never reported back. Do not read streamErr — the stream goroutine may
@@ -869,6 +920,12 @@ turnLoop:
 		if limited, ok := asRateLimited(providerErr); ok {
 			return turnResult{}, &rateLimitedError{cause: limited, assistantMessageID: assistantMessageID}
 		}
+	}
+
+	// And a provider that answered "the service is failing", which is worth
+	// a few more tries before it is the turn's outcome. Same guard.
+	if providerErr != nil && seq == 0 && isProviderBusy(providerErr) {
+		return turnResult{}, &providerBusyError{cause: providerErr, assistantMessageID: assistantMessageID}
 	}
 
 	// A stream that closed without an error but also without saying
@@ -1276,7 +1333,7 @@ func permissionMetadata(toolName string, input map[string]any) map[string]any {
 // failInterruptedTools settles tools left pending or running by an earlier
 // interrupted drain, matching the TypeScript pre-drain cleanup.
 func (r *Runner) failInterruptedTools(ctx context.Context, sessionID string) error {
-	messages, err := r.Messages.List(ctx, sessionID)
+	messages, err := r.Messages.ListUnsettledAssistants(ctx, sessionID)
 	if err != nil {
 		return err
 	}
@@ -1376,21 +1433,24 @@ func (r *Runner) effectiveContextLimit(model ModelRef) int {
 // ctx carries the durable reads and writes; runCtx is handed to the summary
 // stream, so an interrupt stops a compaction that could otherwise run for
 // minutes.
-func (r *Runner) compactIfNeeded(ctx, runCtx context.Context, sessionID string, resolved resolvedAgent, tools []llm.ToolDefinition) error {
+//
+// It returns the history it loaded when the caller can use it as the turn's
+// own — nil when it loaded none, or when a compaction just rewrote it.
+func (r *Runner) compactIfNeeded(ctx, runCtx context.Context, sessionID string, resolved resolvedAgent, tools []llm.ToolDefinition) ([]StoredMessage, error) {
 	if r.Compactor == nil {
-		return nil
+		return nil, nil
 	}
 	contextLimit := r.effectiveContextLimit(resolved.Model)
 	if contextLimit <= 0 {
-		return nil
+		return nil, nil
 	}
 	history, err := r.Messages.ListForRunner(ctx, sessionID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	requestTokens := 0
 	for _, message := range history {
-		requestTokens += estimateTokens(string(message.Data))
+		requestTokens += estimateTokenBytes(len(message.Data))
 	}
 	// The turn's own system prompt, not the runner default: an agent's
 	// prompt replaces it. Tool schemas ride on every request too.
@@ -1401,12 +1461,23 @@ func (r *Runner) compactIfNeeded(ctx, runCtx context.Context, sessionID string, 
 		}
 	}
 	if !r.Compactor.NeedsCompaction(history, contextLimit, requestTokens) {
-		return nil
+		return history, nil
 	}
-	if _, err := r.Compactor.Compact(runCtx, sessionID, history, resolved.Model); err != nil {
-		return err
+	// A summary that just failed for this session is not retried on every
+	// step: each attempt is a full-history request to a provider that is
+	// already refusing them. The reactive path — an actual overflow — does
+	// not consult this and still tries.
+	if r.Compactor.coolingDown(sessionID) {
+		return history, nil
 	}
-	return nil
+	compacted, err := r.Compactor.Compact(runCtx, sessionID, history, resolved.Model)
+	if err != nil {
+		return nil, err
+	}
+	if compacted {
+		return nil, nil
+	}
+	return history, nil
 }
 
 // LoadSessionAgent reads the agent stored on a session row, if any.

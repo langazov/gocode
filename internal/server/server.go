@@ -7,7 +7,9 @@ import (
 	"net"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/langazov/gocode-go/internal/agent"
 	"github.com/langazov/gocode-go/internal/background"
@@ -216,7 +218,8 @@ func Run(addr string) error {
 // services.
 func RunWith(addr string, sessionService *session.Service, bus *event.Bus, permissions *permission.Engine) error {
 	server := &Server{Session: sessionService, Bus: bus, Permissions: permissions}
-	srv := &http.Server{Addr: addr, Handler: server.Mux()}
+	srv := newHTTPServer(server.Mux())
+	srv.Addr = addr
 	return srv.ListenAndServe()
 }
 
@@ -229,8 +232,7 @@ func Serve(listener net.Listener, sessionService *session.Service, bus *event.Bu
 
 // ServeOn serves a prepared mux on the listener.
 func ServeOn(listener net.Listener, handler http.Handler) error {
-	srv := &http.Server{Handler: handler}
-	return srv.Serve(listener)
+	return newHTTPServer(handler).Serve(listener)
 }
 
 type permissionReplyRequest struct {
@@ -305,6 +307,15 @@ type eventWire struct {
 // eventStreamBuffer bounds one SSE subscriber's backlog.
 const eventStreamBuffer = 1024
 
+// eventStreamHeartbeat is how often a quiet event stream carries a comment.
+const eventStreamHeartbeat = 20 * time.Second
+
+// EventStreamLagged is the type of the synthetic event the stream carries
+// after it lost events: everything the client derived from the stream may be
+// behind, and it should refetch the durable state it shows. It has no
+// session, no data and no sequence.
+const EventStreamLagged = "server.lagged"
+
 // eventStream serves a server-sent event stream of committed events,
 // optionally filtered by ?sessionID=.
 func (s *Server) eventStream(w http.ResponseWriter, r *http.Request) {
@@ -322,7 +333,7 @@ func (s *Server) eventStream(w http.ResponseWriter, r *http.Request) {
 	// full buffer by design, and a drop is recoverable — clients treat
 	// streamed deltas as a liveness hint and refetch the durable timeline —
 	// but a drop still costs a redraw, so the buffer is generous.
-	events, unsubscribe := s.Bus.Subscribe(eventStreamBuffer)
+	events, dropped, unsubscribe := s.Bus.SubscribeCounted(eventStreamBuffer)
 	defer unsubscribe()
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -331,10 +342,33 @@ func (s *Server) eventStream(w http.ResponseWriter, r *http.Request) {
 	flusher.Flush()
 
 	filter := r.URL.Query().Get("sessionID")
+	// A comment line is ignored by every SSE client. Writing one on a quiet
+	// stream is what surfaces a peer that vanished without closing — the
+	// write fails and the handler, and its subscription, are released —
+	// and keeps an intermediary from timing the idle connection out.
+	heartbeat := time.NewTicker(eventStreamHeartbeat)
+	defer heartbeat.Stop()
+	var droppedSeen uint64
 	for {
+		// The subscription lost events to a full buffer since the last
+		// delivery. Say so, once per burst: the client cannot tell from the
+		// stream itself, and an unannounced gap leaves it showing a turn
+		// that already ended as still running.
+		if now := dropped(); now != droppedSeen {
+			droppedSeen = now
+			if _, err := w.Write([]byte(`data: {"type":"` + EventStreamLagged + `"}` + "\n\n")); err != nil {
+				return
+			}
+			flusher.Flush()
+		}
 		select {
 		case <-r.Context().Done():
 			return
+		case <-heartbeat.C:
+			if _, err := w.Write([]byte(": ping\n\n")); err != nil {
+				return
+			}
+			flusher.Flush()
 		case payload := <-events:
 			wire := toEventWire(payload)
 			if filter != "" && wire.Session != filter {
@@ -450,7 +484,17 @@ func (s *Server) interruptSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) listMessages(w http.ResponseWriter, r *http.Request) {
-	messages, err := s.Session.Messages.List(r.Context(), r.PathValue("sessionID"))
+	// ?since=<timeUpdated> asks for an incremental read: every message is
+	// still listed, so the caller sees deletions and ordering, but one that
+	// has not been updated since carries "unchanged": true in place of its
+	// data. Without the parameter the response is what it always was.
+	var messages []session.StoredMessage
+	var err error
+	if since, parseErr := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64); parseErr == nil && since > 0 {
+		messages, err = s.Session.Messages.ListSince(r.Context(), r.PathValue("sessionID"), since)
+	} else {
+		messages, err = s.Session.Messages.List(r.Context(), r.PathValue("sessionID"))
+	}
 	if err != nil {
 		writeServiceError(w, err)
 		return
@@ -461,7 +505,9 @@ func (s *Server) listMessages(w http.ResponseWriter, r *http.Request) {
 		Type        string          `json:"type"`
 		Seq         int             `json:"seq"`
 		TimeCreated int64           `json:"timeCreated"`
-		Data        json.RawMessage `json:"data"`
+		TimeUpdated int64           `json:"timeUpdated"`
+		Data        json.RawMessage `json:"data,omitempty"`
+		Unchanged   bool            `json:"unchanged,omitempty"`
 	}
 	out := make([]messageResponse, 0, len(messages))
 	for _, message := range messages {
@@ -471,7 +517,9 @@ func (s *Server) listMessages(w http.ResponseWriter, r *http.Request) {
 			Type:        message.Type,
 			Seq:         message.Seq,
 			TimeCreated: message.TimeCreated,
+			TimeUpdated: message.TimeUpdated,
 			Data:        message.Data,
+			Unchanged:   message.Data == nil,
 		})
 	}
 	writeJSON(w, http.StatusOK, out)

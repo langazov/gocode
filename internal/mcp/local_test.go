@@ -3,9 +3,11 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"strconv"
 	"testing"
+	"time"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -20,9 +22,18 @@ import (
 
 const stdioServerEnv = "GOCODE_MCP_TEST_STDIO_SERVER"
 
+// stdioServerCrash is the stdioServerEnv value for a server that completes
+// the handshake, answers tools/list, and then exits: the crash-after-connect
+// loop the reconnect backoff has to survive. stdioServerLogEnv names a file
+// it appends each start's time to, so a test can see how often it was run.
+const (
+	stdioServerCrash  = "crash"
+	stdioServerLogEnv = "GOCODE_MCP_TEST_STDIO_SERVER_LOG"
+)
+
 func TestMain(m *testing.M) {
-	if os.Getenv(stdioServerEnv) == "1" {
-		runTestStdioServer()
+	if mode := os.Getenv(stdioServerEnv); mode != "" {
+		runTestStdioServer(mode)
 		os.Exit(0)
 	}
 	// Isolate the data dir for the whole package: the usage store
@@ -42,8 +53,31 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-func runTestStdioServer() {
+func runTestStdioServer(mode string) {
+	if path := os.Getenv(stdioServerLogEnv); path != "" {
+		if file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
+			fmt.Fprintln(file, time.Now().UnixNano())
+			file.Close()
+		}
+	}
 	server := sdkmcp.NewServer(&sdkmcp.Implementation{Name: "test-stdio-server", Version: "v0.0.1"}, nil)
+	if mode == stdioServerCrash {
+		// Exit only once the tool list has been served, so the client's
+		// connect succeeds every time and the drop is a drop, not a failed
+		// connect.
+		server.AddReceivingMiddleware(func(next sdkmcp.MethodHandler) sdkmcp.MethodHandler {
+			return func(ctx context.Context, method string, req sdkmcp.Request) (sdkmcp.Result, error) {
+				result, err := next(ctx, method, req)
+				if method == "tools/list" {
+					go func() {
+						time.Sleep(50 * time.Millisecond)
+						os.Exit(0)
+					}()
+				}
+				return result, err
+			}
+		})
+	}
 	server.AddTool(&sdkmcp.Tool{
 		Name:        "add",
 		Description: "adds two numbers",

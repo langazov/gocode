@@ -166,3 +166,40 @@ func TestParentIDSurvivesRefetch(t *testing.T) {
 		t.Fatalf("root session ParentID/Agent = %q/%q, want empty", root.ParentID, root.Agent)
 	}
 }
+
+// Deleting a session has to take its event log with it. The log hangs off
+// event_sequence rather than the session row, so the cascade alone left it
+// behind for good.
+func TestDeleteRemovesTheSessionsEvents(t *testing.T) {
+	bus, database := setup(t)
+	ctx := context.Background()
+	service := &Service{DB: database, Bus: bus, Messages: NewMessageStore(database)}
+	if _, err := Admit(ctx, bus, database, AdmitInput{
+		ID: "msg_1", SessionID: "ses_1", Prompt: Prompt{Text: "hello"}, Delivery: DeliverySteer,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	count := func(query string) int {
+		t.Helper()
+		var n int
+		if err := database.QueryRow(ctx, query, "ses_1").Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if count(`SELECT count(*) FROM event WHERE aggregate_id = ?`) == 0 {
+		t.Fatal("test setup recorded no events")
+	}
+	if err := service.Delete(ctx, "ses_1"); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(`SELECT count(*) FROM event WHERE aggregate_id = ?`); n != 0 {
+		t.Fatalf("%d events survived the session's deletion", n)
+	}
+	if n := count(`SELECT count(*) FROM event_sequence WHERE aggregate_id = ?`); n != 0 {
+		t.Fatal("the session's sequence row survived its deletion")
+	}
+	if err := service.Delete(ctx, "ses_1"); err == nil {
+		t.Fatal("deleting a missing session must still report not found")
+	}
+}

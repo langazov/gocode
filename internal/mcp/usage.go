@@ -100,7 +100,7 @@ func usageWrite(data map[string]UsageEntry) error {
 	if err := os.MkdirAll(filepath.Dir(usagePath()), 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(usagePath(), encoded, 0o600)
+	return writeFileAtomic(usagePath(), encoded, 0o600)
 }
 
 // withUsageLock file-locks mcp-usage.json around a read-modify-write cycle,

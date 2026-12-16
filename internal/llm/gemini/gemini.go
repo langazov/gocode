@@ -68,7 +68,7 @@ func (c *Client) Stream(ctx context.Context, request llm.Request, emit func(llm.
 	}
 	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		data, _ := io.ReadAll(res.Body)
+		data, _ := io.ReadAll(io.LimitReader(res.Body, llm.MaxErrorBodyBytes))
 		err := parseError(res, data)
 		emit(llm.StreamEvent{Type: llm.EventProviderError, Error: err})
 		return err
@@ -319,6 +319,9 @@ type APIError struct {
 	StatusCode int
 	Message    string
 }
+
+// HTTPStatus implements llm.HTTPStatusError.
+func (e *APIError) HTTPStatus() int { return e.StatusCode }
 
 func (e *APIError) Error() string {
 	return fmt.Sprintf("gemini: %d %s", e.StatusCode, e.Message)

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/langazov/gocode-go/internal/llm"
@@ -79,7 +80,7 @@ func (c *Client) Stream(ctx context.Context, request llm.Request, emit func(llm.
 	}
 	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		data, _ := io.ReadAll(res.Body)
+		data, _ := io.ReadAll(io.LimitReader(res.Body, llm.MaxErrorBodyBytes))
 		err := parseError(res, data)
 		emit(llm.StreamEvent{Type: llm.EventProviderError, Error: err})
 		return err
@@ -422,6 +423,13 @@ func readStream(reader io.Reader, emit func(llm.StreamEvent)) error {
 		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
 			continue
 		}
+		// An error raised after the 200 arrives as a data frame of its own:
+		// {"error":{"message":…,"code":…}}. It has no choices, so it used to
+		// be skipped like any other empty chunk, and the stream then ended
+		// looking like a completion that said nothing.
+		if chunk.Error != nil && chunk.Error.Message != "" {
+			return &APIError{StatusCode: chunk.Error.status(), Message: chunk.Error.Message}
+		}
 		if chunk.Usage != nil {
 			cacheRead := chunk.Usage.PromptCacheHitTokens
 			if details := chunk.Usage.PromptTokensDetails; details != nil && details.CachedTokens != 0 {
@@ -560,7 +568,30 @@ func sortedKeys(m map[int]*toolAccumulator) []int {
 	return keys
 }
 
+// streamError is an error frame inside the stream. Code is a number on
+// OpenRouter and most relays and a string ("server_error") on others.
+type streamError struct {
+	Message string          `json:"message"`
+	Code    json.RawMessage `json:"code"`
+}
+
+// status reads Code as an HTTP status when it is one.
+func (e *streamError) status() int {
+	var code int
+	if json.Unmarshal(e.Code, &code) == nil && code >= 400 && code < 600 {
+		return code
+	}
+	var text string
+	if json.Unmarshal(e.Code, &text) == nil {
+		if n, err := strconv.Atoi(text); err == nil && n >= 400 && n < 600 {
+			return n
+		}
+	}
+	return 0
+}
+
 type streamChunk struct {
+	Error   *streamError `json:"error"`
 	Choices []struct {
 		Delta struct {
 			// Content is a plain string on most backends, but Mistral
@@ -612,6 +643,9 @@ type APIError struct {
 	StatusCode int
 	Message    string `json:"message"`
 }
+
+// HTTPStatus implements llm.HTTPStatusError.
+func (e *APIError) HTTPStatus() int { return e.StatusCode }
 
 func (e *APIError) Error() string {
 	return fmt.Sprintf("openai: %d %s", e.StatusCode, e.Message)

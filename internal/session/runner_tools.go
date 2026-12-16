@@ -6,6 +6,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/langazov/gocode-go/internal/event"
+	"github.com/langazov/gocode-go/internal/global"
 	"github.com/langazov/gocode-go/internal/llm"
 )
 
@@ -96,7 +97,7 @@ func (r *Runner) settleTool(ctx context.Context, sem chan struct{}, done <-chan 
 	}
 	defer func() { <-sem }()
 
-	output, err := r.executeTool(ctx, req.sessionID, req.assistantMessageID, req.agentID, req.call)
+	output, err := r.executeToolRecovered(ctx, req)
 	send(settlement{
 		call:    req.call,
 		seq:     req.seq,
@@ -146,3 +147,16 @@ func (r *Runner) publishSettlement(ctx context.Context, sessionID, assistantMess
 // — and with it the coordinator entry, and with it the interface's spinner —
 // open forever.
 const drainDeadline = 250 * time.Millisecond
+
+// executeToolRecovered runs one tool call and turns a panic into the call's
+// error. Tools run model-supplied arguments through builtin, MCP and plugin
+// code; a panic there settles as a failed tool call the model can read and
+// react to, rather than ending the process.
+func (r *Runner) executeToolRecovered(ctx context.Context, req toolRequest) (output string, err error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			output, err = "", global.PanicError("tool "+req.call.Name, rec)
+		}
+	}()
+	return r.executeTool(ctx, req.sessionID, req.assistantMessageID, req.agentID, req.call)
+}

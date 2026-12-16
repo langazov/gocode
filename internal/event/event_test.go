@@ -434,3 +434,27 @@ func TestPublishSurvivesASecondProcess(t *testing.T) {
 		t.Fatalf("latest seq = %d, want %d: %d events were lost", seq, want, want-seq)
 	}
 }
+
+// unsubscribe used to flag the subscriber and leave it on the bus, so a
+// server kept one buffered channel per event-stream connection ever opened.
+func TestUnsubscribeRemovesSubscriber(t *testing.T) {
+	bus := NewBus(nil)
+	_, keepDropped, keep := bus.SubscribeCounted(1)
+	defer keep()
+	for i := 0; i < 100; i++ {
+		_, unsubscribe := bus.Subscribe(4)
+		unsubscribe()
+		unsubscribe() // idempotent
+	}
+	if got := len(bus.subscribers); got != 1 {
+		t.Fatalf("%d subscribers remain after 100 unsubscribes, want 1", got)
+	}
+
+	// The one that stayed has room for a single event; the rest are counted.
+	for i := 0; i < 3; i++ {
+		bus.notify(Payload{Type: "x"})
+	}
+	if got := keepDropped(); got != 2 {
+		t.Fatalf("dropped = %d, want 2", got)
+	}
+}

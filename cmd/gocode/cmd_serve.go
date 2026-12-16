@@ -33,7 +33,10 @@ func runServeCommand(a *clix.Args) error {
 	}
 	fmt.Printf("gocode server listening on http://%s\n", listener.Addr().String())
 	srv := stack.newServer()
-	return server.ServeOn(listener, srv.Mux())
+	ctx, stop := signalContext()
+	defer stop()
+	defer stack.Shutdown()
+	return server.ServeUntil(ctx, listener, serverHandler(srv.Mux()))
 }
 
 // networkAddr resolves --hostname/--port (and --mdns's hostname default) the

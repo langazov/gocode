@@ -4,10 +4,12 @@
 package vcs
 
 import (
+	"context"
 	"math"
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 )
 
 // Cap constants, porting project/vcs.ts lines 11-13. The context request is
@@ -25,6 +27,28 @@ const (
 	defaultPatchBytes   = MaxPatchBytes
 	vcsDiffContextLines = 12
 )
+
+// Bounds on one request. They are this port's own: the TS service has none
+// and relies on the repository being reasonable, which a directory with a
+// freshly unpacked dependency tree or a build output nobody ignored is not.
+const (
+	// diffTimeout is the budget for a whole Diff, across every git process
+	// it starts. A diff that has not finished by then answers with what it
+	// has (later files carry header-only patches) rather than never.
+	diffTimeout = 30 * time.Second
+	// infoTimeout is the budget for Info's handful of ref lookups.
+	infoTimeout = 10 * time.Second
+	// maxUntrackedFiles caps how many untracked files get a stat and a
+	// patch of their own. Each patch is a git process (untracked files
+	// cannot be batched: `diff --no-index` takes one pair), so without a cap
+	// the request costs one fork per untracked file. Files past the cap are
+	// still listed, the way files past the total-patch cap are.
+	defaultMaxUntrackedFiles = 300
+)
+
+// maxUntrackedFiles is a variable only so a test can reach the cap without
+// creating hundreds of files.
+var maxUntrackedFiles = defaultMaxUntrackedFiles
 
 // FileDiff is one file's diff, mirroring the VcsFileDiff schema
 // (project/vcs.ts): the patch text, line counts, and coarse status. The
@@ -67,17 +91,25 @@ type RepoInfo struct {
 // Info resolves branch and default branch for dir. ok=false outside a git
 // repository, where every diff endpoint answers an empty list.
 func Info(dir string) (RepoInfo, bool) {
-	branch := Branch(dir)
-	if branch == "" && !HasHead(dir) {
+	return InfoContext(context.Background(), dir)
+}
+
+// InfoContext is Info bounded by ctx as well as by infoTimeout, for callers
+// that have a request context to give up with.
+func InfoContext(ctx context.Context, dir string) (RepoInfo, bool) {
+	ctx, cancel := context.WithTimeout(ctx, infoTimeout)
+	defer cancel()
+	branch := Branch(ctx, dir)
+	if branch == "" && !HasHead(ctx, dir) {
 		// Both probes failing means git either isn't installed or this isn't
 		// a work tree. Branch alone can be empty on a detached HEAD inside a
 		// perfectly good repository, so HasHead is the tiebreaker.
-		if !gitCheck(dir, "rev-parse", "--is-inside-work-tree") {
+		if !gitCheck(ctx, dir, "rev-parse", "--is-inside-work-tree") {
 			return RepoInfo{}, false
 		}
 	}
 	info := RepoInfo{Branch: branch}
-	if base, ok := DefaultBranch(dir); ok {
+	if base, ok := DefaultBranch(ctx, dir); ok {
 		info.DefaultBranch = base.Name
 	}
 	return info, true
@@ -253,11 +285,11 @@ func splitQuoted(value string) (string, string) {
 // batchPatches renders one combined patch and indexes the chunks by file,
 // porting batchPatches. Files the split cannot attribute land under their
 // list-order name (TS's `list[index]?.file` fallback).
-func batchPatches(dir, ref string, list []Item, opts patchOptions) patchBatch {
+func batchPatches(ctx context.Context, dir, ref string, list []Item, opts patchOptions) patchBatch {
 	if len(list) == 0 {
 		return patchBatch{patches: map[string]string{}}
 	}
-	result := PatchAll(dir, ref, opts)
+	result := PatchAll(ctx, dir, ref, opts)
 	patches := map[string]string{}
 	for i, chunk := range splitGitPatch(result) {
 		file := fileFromPatchChunk(chunk)
@@ -276,12 +308,12 @@ func batchPatches(dir, ref string, list []Item, opts patchOptions) patchBatch {
 // (project/vcs.ts's nativePatch): tracked files diff against ref; untracked
 // ones diff against /dev/null. A truncated render is discarded — the caller
 // substitutes an empty patch rather than show half a diff.
-func nativePatch(dir, ref string, item Item, opts patchOptions) string {
+func nativePatch(ctx context.Context, dir, ref string, item Item, opts patchOptions) string {
 	var result PatchResult
 	if item.Code == "??" || ref == "" {
-		result = PatchUntracked(dir, item.File, opts)
+		result = PatchUntracked(ctx, dir, item.File, opts)
 	} else {
-		result = Patch(dir, ref, item.File, opts)
+		result = Patch(ctx, dir, ref, item.File, opts)
 	}
 	if !result.Truncated {
 		return result.Text
@@ -302,7 +334,7 @@ func totalPatch(file, patch string, total int) (string, bool, int) {
 // patchForItem picks a file's patch: the batched chunk when present, the
 // per-file render when the batch was capped or the file is untracked
 // (patchForItem).
-func patchForItem(dir, ref string, item Item, batch patchBatch, capped bool, opts patchOptions) string {
+func patchForItem(ctx context.Context, dir, ref string, item Item, batch patchBatch, capped bool, opts patchOptions) string {
 	if capped {
 		return emptyPatch(item.File)
 	}
@@ -312,32 +344,45 @@ func patchForItem(dir, ref string, item Item, batch patchBatch, capped bool, opt
 	if item.Code != "??" && batch.capped {
 		return emptyPatch(item.File)
 	}
-	return nativePatch(dir, ref, item, opts)
+	return nativePatch(ctx, dir, ref, item, opts)
 }
 
 // buildFiles assembles the final FileDiff list, porting `files`: sorted by
 // path, each with its stat (numstat map, untracked stat fallback) and patch,
 // under the total-patch byte budget.
-func buildFiles(dir, ref string, list []Item, stats map[string]Stat, batch patchBatch, opts patchOptions) []FileDiff {
+//
+// Per-file work — reading an untracked file for its stat, starting git for a
+// patch the batch did not cover — stops for good once the request is spent:
+// the total-patch cap tripped, the untracked-file cap reached, or the context
+// done. TS keeps calling statUntracked for every remaining file after the cap
+// trips; here the remaining files are listed with a header-only patch and no
+// counts, so a directory of ten thousand untracked files costs the first few
+// hundred and a listing of the rest.
+func buildFiles(ctx context.Context, dir, ref string, list []Item, stats map[string]Stat, batch patchBatch, opts patchOptions) []FileDiff {
 	sort.Slice(list, func(i, j int) bool { return list[i].File < list[j].File })
 
 	out := make([]FileDiff, 0, len(list))
 	total := 0
 	capped := false
+	untracked := 0
 	for _, item := range list {
+		spent := capped || ctx.Err() != nil
 		stat, ok := stats[item.File]
 		if !ok && item.Status == StatusAdded {
-			if untracked, found := StatUntracked(dir, item.File); found {
-				stat = untracked
-				ok = true
+			untracked++
+			if untracked > maxUntrackedFiles {
+				spent = true
+			}
+			if !spent {
+				stat, ok = StatUntracked(dir, item.File)
 			}
 		}
 		var patch string
-		if capped {
+		if spent {
 			patch = emptyPatch(item.File)
 		} else {
 			var tripped bool
-			patch, tripped, total = totalPatch(item.File, patchForItem(dir, ref, item, batch, capped, opts), total)
+			patch, tripped, total = totalPatch(item.File, patchForItem(ctx, dir, ref, item, batch, capped, opts), total)
 			capped = capped || tripped
 		}
 		status := item.Status
@@ -388,13 +433,13 @@ func mergeItems(lists ...[]Item) []Item {
 
 // diffAgainstRef assembles the diff of the working tree (including
 // untracked files) against a resolved ref, porting diffAgainstRef.
-func diffAgainstRef(dir, ref string, opts patchOptions) []FileDiff {
-	list := NameStatus(dir, ref)
-	stats := Numstat(dir, ref)
-	untracked := untrackedItems(Status(dir))
+func diffAgainstRef(ctx context.Context, dir, ref string, opts patchOptions) []FileDiff {
+	list := NameStatus(ctx, dir, ref)
+	stats := Numstat(ctx, dir, ref)
+	untracked := untrackedItems(Status(ctx, dir))
 	merged := mergeItems(list, untracked)
-	batch := batchPatches(dir, ref, list, opts)
-	return buildFiles(dir, ref, merged, statMap(stats), batch, opts)
+	batch := batchPatches(ctx, dir, ref, list, opts)
+	return buildFiles(ctx, dir, ref, merged, statMap(stats), batch, opts)
 }
 
 // untrackedItems filters a status list down to untracked paths.
@@ -411,56 +456,55 @@ func untrackedItems(list []Item) []Item {
 // DiffWorkingTree is mode "git": HEAD as the base when one exists, otherwise
 // the untracked-only listing a fresh repository produces (project/vcs.ts's
 // `track` with ref undefined).
-func DiffWorkingTree(dir string, opts patchOptions) []FileDiff {
-	var ref string
-	if HasHead(dir) {
-		ref = "HEAD"
+func DiffWorkingTree(ctx context.Context, dir string, opts patchOptions) []FileDiff {
+	if !HasHead(ctx, dir) {
+		// A fresh repository has nothing to diff against: every path status
+		// lists is new, and each is rendered against /dev/null.
+		batch := patchBatch{patches: map[string]string{}}
+		return buildFiles(ctx, dir, "", Status(ctx, dir), map[string]Stat{}, batch, opts)
 	}
-	// Untracked files are listed by status either way; a fresh repository's
-	// NameStatus(HEAD) would error and return nothing, which the untracked
-	// union restores.
-	list := Status(dir)
-	stats := statMap(Numstat(dir, ref))
-	var batch patchBatch
-	if ref != "" {
-		list = mergeItems(NameStatus(dir, ref), untrackedItems(list))
-		batch = batchPatches(dir, ref, NameStatus(dir, ref), opts)
-	} else {
-		batch = patchBatch{patches: map[string]string{}}
-	}
-	return buildFiles(dir, ref, list, stats, batch, opts)
+	return diffAgainstRef(ctx, dir, "HEAD", opts)
 }
 
 // DiffBranch is mode "branch": the merge base with the default branch, empty
 // when there is no default branch or the current branch already is it
 // (Vcs.diff's branch arm).
-func DiffBranch(dir string, opts patchOptions) []FileDiff {
-	base, ok := DefaultBranch(dir)
+func DiffBranch(ctx context.Context, dir string, opts patchOptions) []FileDiff {
+	base, ok := DefaultBranch(ctx, dir)
 	if !ok {
 		return nil
 	}
-	branch := Branch(dir)
+	branch := Branch(ctx, dir)
 	if branch != "" && branch == base.Name {
 		return nil
 	}
-	ref := MergeBase(dir, base.Ref)
+	ref := MergeBase(ctx, dir, base.Ref)
 	if ref == "" {
 		return nil
 	}
-	return diffAgainstRef(dir, ref, opts)
+	return diffAgainstRef(ctx, dir, ref, opts)
 }
 
 // Diff produces the file diff for a mode. Unknown modes and non-git
 // directories yield an empty result rather than an error, matching the TS
-// service's empty-array arms. Context is the number of context lines the
+// service's empty-array arms. lines is the number of context lines the
 // interface wants (the TUI passes 12, its VCS_DIFF_CONTEXT_LINES); zero
 // means the producers' full-context default.
-func Diff(dir, mode string, context int) []FileDiff {
-	opts := patchOptions{Context: context}
+func Diff(dir, mode string, lines int) []FileDiff {
+	return DiffContext(context.Background(), dir, mode, lines)
+}
+
+// DiffContext is Diff bounded by ctx as well as by diffTimeout. A caller
+// answering an HTTP request passes the request's context, so a client that
+// went away stops the git processes started on its behalf.
+func DiffContext(ctx context.Context, dir, mode string, lines int) []FileDiff {
+	ctx, cancel := context.WithTimeout(ctx, diffTimeout)
+	defer cancel()
+	opts := patchOptions{Context: lines}
 	switch mode {
 	case ModeBranch:
-		return DiffBranch(dir, opts)
+		return DiffBranch(ctx, dir, opts)
 	default:
-		return DiffWorkingTree(dir, opts)
+		return DiffWorkingTree(ctx, dir, opts)
 	}
 }

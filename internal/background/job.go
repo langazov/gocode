@@ -8,9 +8,13 @@ package background
 
 import (
 	"context"
+	"errors"
+	"slices"
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/langazov/gocode-go/internal/global"
 )
 
 type Status string
@@ -65,6 +69,29 @@ type job struct {
 type Registry struct {
 	mu   sync.Mutex
 	jobs map[string]*job
+	// settled lists finished jobs, oldest first, so Start can forget the
+	// ones past maxSettledJobs.
+	settled []string
+}
+
+// maxSettledJobs is how many finished jobs stay readable. A finished job
+// keeps its whole output, and nothing ever removed one, so a long-lived
+// server held the result of every subagent it had ever run. The model reads
+// a result shortly after the job ends; a few hundred back is far more than
+// that needs.
+const maxSettledJobs = 256
+
+// pruneLocked forgets the oldest finished jobs beyond maxSettledJobs. A job
+// that was started again under the same ID is running, not finished, and is
+// skipped.
+func (r *Registry) pruneLocked() {
+	for len(r.settled) > maxSettledJobs {
+		id := r.settled[0]
+		r.settled = r.settled[1:]
+		if item, ok := r.jobs[id]; ok && item.info.Status != StatusRunning {
+			delete(r.jobs, id)
+		}
+	}
 }
 
 func NewRegistry() *Registry {
@@ -101,13 +128,29 @@ func (r *Registry) Start(ctx context.Context, input StartInput) Info {
 	if input.Background {
 		close(item.demote)
 	}
+	if _, restarted := r.jobs[input.ID]; restarted {
+		// The ID is running again; its earlier finish must not count
+		// toward pruning it.
+		r.settled = slices.DeleteFunc(r.settled, func(id string) bool { return id == input.ID })
+	}
 	r.jobs[input.ID] = item
 	info := item.info
 	r.mu.Unlock()
 
 	go func() {
-		output, err := input.Run(runCtx)
-		r.settle(input.ID, output, err)
+		var (
+			output string
+			err    error
+		)
+		// Settle even when Run panics: an unsettled job blocks every waiter
+		// on Done forever.
+		defer func() {
+			if rec := recover(); rec != nil {
+				output, err = "", global.PanicError("background job "+input.ID, rec)
+			}
+			r.settle(input.ID, output, err)
+		}()
+		output, err = input.Run(runCtx)
 	}()
 	return info
 }
@@ -131,12 +174,14 @@ func (r *Registry) settle(id, output string, err error) {
 		item.info.Output = output
 	}
 	item.cancel()
+	r.settled = append(r.settled, id)
+	r.pruneLocked()
 	r.mu.Unlock()
 	item.once.Do(func() { close(item.done) })
 }
 
 func runCancelled(err error) bool {
-	return err == context.Canceled
+	return errors.Is(err, context.Canceled)
 }
 
 // Done returns a channel closed when the job settles. A nil channel (unknown

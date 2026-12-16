@@ -7,6 +7,7 @@ import (
 	"io"
 	"math/rand"
 	"net"
+	"net/http"
 	"strings"
 	"syscall"
 	"time"
@@ -144,6 +145,60 @@ var (
 	emptyRetryDelay    = 500 * time.Millisecond
 )
 
+// providerBusyError marks a step the provider refused because the service
+// itself was struggling: a 500, 502, 503, 504, or Anthropic's 529
+// "overloaded". These are the errors every provider's own documentation says
+// to retry, and they clear in seconds far more often than not — yet they used
+// to settle the step as failed on the first one, leaving the user to type
+// "continue" by hand.
+//
+// Like the other retried failures it is only raised for a step that
+// dispatched no tool, so re-running cannot repeat a side effect.
+type providerBusyError struct {
+	cause              error
+	assistantMessageID string
+}
+
+func (e *providerBusyError) Error() string { return e.cause.Error() }
+func (e *providerBusyError) Unwrap() error { return e.cause }
+
+// Retry pacing for providerBusyError: a few attempts, backing off, then the
+// failure is settled as it always was. Bounded rather than indefinite
+// because, unlike an unreachable network, a provider that keeps answering
+// 5xx may be telling the truth about this particular request.
+var (
+	busyRetryAttempts   = 4
+	busyRetryFirstDelay = 2 * time.Second
+	busyRetryMaxDelay   = 30 * time.Second
+)
+
+// isProviderBusy reports whether err is a server-side failure worth
+// re-attempting. The status comes from the provider client's typed error,
+// never from the message text.
+func isProviderBusy(err error) bool {
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	switch llm.StatusOf(err) {
+	case http.StatusInternalServerError, http.StatusBadGateway,
+		http.StatusServiceUnavailable, http.StatusGatewayTimeout, 529:
+		return true
+	}
+	return false
+}
+
+// busyRetryDelay is the wait before the nth re-attempt (1-based).
+func busyRetryDelay(attempt int) time.Duration {
+	delay := busyRetryFirstDelay
+	for i := 1; i < attempt && delay < busyRetryMaxDelay; i++ {
+		delay *= 2
+	}
+	if delay > busyRetryMaxDelay {
+		delay = busyRetryMaxDelay
+	}
+	return jitter(delay)
+}
+
 // sleepCtx pauses for delay or until ctx ends. The empty-completion retry
 // uses it instead of waitBeforeRetry: there is no outage to watch the link
 // for, only a short breather before asking again.
@@ -268,6 +323,8 @@ type networkHold struct {
 	// spent, so a run of empties exhausts one bounded budget instead of
 	// retrying forever.
 	emptyRetries int
+	// busyRetries counts the re-attempts spent on provider 5xx errors.
+	busyRetries int
 }
 
 // awaitNetwork holds a turn whose step could not reach the provider, and

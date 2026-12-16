@@ -54,6 +54,14 @@ type FileStatus struct {
 	Staged   bool   `json:"staged"`
 }
 
+// waitDelay bounds how long a git call waits for its output pipes once the
+// timeout has killed git. The timeout kills only git itself; a child it
+// started (ssh for a fetch, a credential helper, a hook) survives holding the
+// same pipes, and Run does not return while any writer has them open. Without
+// this a push to an unreachable host "timed out" only when ssh itself gave
+// up, minutes after the deadline the caller was promised.
+const waitDelay = 2 * time.Second
+
 type runOpts struct {
 	stdin      string
 	timeout    time.Duration
@@ -70,6 +78,7 @@ func git(ctx context.Context, dir string, o runOpts, args ...string) (string, er
 	defer cancel()
 	cmd := exec.CommandContext(cctx, "git", append([]string{"-c", "core.quotepath=off", "-c", "color.ui=false"}, args...)...)
 	cmd.Dir = dir
+	cmd.WaitDelay = waitDelay
 	cmd.Env = append(os.Environ(),
 		"GIT_TERMINAL_PROMPT=0", // fail instead of asking for credentials
 		"GIT_EDITOR=true",       // merge/rebase --continue keep the prepared message
@@ -115,6 +124,7 @@ func combined(ctx context.Context, dir string, timeout time.Duration, args ...st
 	defer cancel()
 	cmd := exec.CommandContext(cctx, "git", args...)
 	cmd.Dir = dir
+	cmd.WaitDelay = waitDelay
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_EDITOR=true", "LC_ALL=C")
 	out, err := cmd.CombinedOutput()
 	text := strings.TrimSpace(string(out))

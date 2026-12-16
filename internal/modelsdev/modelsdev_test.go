@@ -407,3 +407,90 @@ func TestRefreshForce(t *testing.T) {
 		t.Fatalf("expected catalog after forced refresh, got %d", len(catalog))
 	}
 }
+
+// notACatalog serves 200 responses that are not the catalog: what a captive
+// portal, a misconfigured proxy or an empty upstream hands back.
+func notACatalog(t *testing.T, body string) *Service {
+	t.Helper()
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	t.Setenv("GOCODE_MODELS_PATH", "")
+	t.Setenv("GOCODE_DISABLE_MODELS_FETCH", "")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(body))
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("GOCODE_MODELS_URL", srv.URL)
+	return New()
+}
+
+// A refresh that receives a sign-in page with a 200 must leave the cache
+// alone. It used to rename the page over the catalog, and the next start then
+// deleted the "corrupt" cache and had nothing.
+func TestRefreshKeepsTheCacheWhenTheBodyIsNotACatalog(t *testing.T) {
+	for name, body := range map[string]string{
+		"html page":     "<html><body>Sign in to continue</body></html>",
+		"json error":    `{"error": "upstream unavailable"}`,
+		"empty object":  `{}`,
+		"null":          `null`,
+		"truncated":     fixture[:len(fixture)/2],
+		"empty body":    "",
+		"array of junk": `[1, 2, 3]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			service := notACatalog(t, body)
+			if err := os.MkdirAll(filepath.Dir(service.Filepath), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(service.Filepath, []byte(fixture), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := service.Refresh(context.Background(), true); err == nil {
+				t.Error("a refresh that fetched no catalog reported success")
+			}
+			onDisk, err := os.ReadFile(service.Filepath)
+			if err != nil {
+				t.Fatalf("the cache is gone: %v", err)
+			}
+			if string(onDisk) != fixture {
+				t.Fatalf("the cache was overwritten with the bad body: %.60q", onDisk)
+			}
+			catalog, err := service.Get(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(catalog) != 2 {
+				t.Fatalf("expected the cached catalog, got %d providers", len(catalog))
+			}
+			leftovers, _ := filepath.Glob(service.Filepath + ".*.tmp")
+			if len(leftovers) != 0 {
+				t.Errorf("temp files left behind: %v", leftovers)
+			}
+		})
+	}
+}
+
+// A corrupt cache with no good source behind it is the offline case, not an
+// error: the snapshot compiled into the binary is the catalog. This used to
+// return the decode error of the fetched page, leaving the app with no model
+// list at all.
+func TestCorruptCacheFallsBackToTheSnapshot(t *testing.T) {
+	service := notACatalog(t, "<html>captive portal</html>")
+	if err := os.MkdirAll(filepath.Dir(service.Filepath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(service.Filepath, []byte("<html>captive portal</html>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	catalog, err := service.Get(context.Background())
+	if err != nil {
+		t.Fatalf("a corrupt cache must not be an error: %v", err)
+	}
+	if entry, ok := catalog["anthropic"]; !ok || len(entry.Models) == 0 {
+		t.Fatalf("expected the embedded snapshot, got %d providers", len(catalog))
+	}
+	if data, err := os.ReadFile(service.Filepath); err == nil {
+		t.Errorf("the bad body was written back as the cache: %.40q", data)
+	}
+}

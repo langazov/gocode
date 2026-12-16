@@ -174,6 +174,11 @@ type Snapshot struct {
 	// Dropped counts events the server-side subscription discarded. Non-zero
 	// means streamed text is incomplete — the refetch is what makes it whole.
 	Dropped int
+	// Resync is set when the event stream reported a gap since the last
+	// snapshot. The interface cannot know which sessions it affected, so it
+	// reloads everything it derives from events: the active timeline, the
+	// pending asks, the queue.
+	Resync bool
 	// ReceivedBytes is how many bytes of model output — assistant text and
 	// reasoning, every session on the stream — have arrived since this
 	// process started. Monotonic, so a reader samples it and takes the
@@ -192,6 +197,8 @@ type Snapshot struct {
 type tree struct {
 	sessions map[string]*SessionNode
 	dirty    map[string]bool
+	// resync backs Snapshot.Resync; cleared when a snapshot is taken.
+	resync bool
 	// receivedBytes backs Snapshot.ReceivedBytes. It is deliberately not
 	// per-session: the footer reports what the model is producing for this
 	// process, and a turn that fans out to subagents is still one stream of
@@ -216,6 +223,13 @@ func (t *tree) node(sessionID string) *SessionNode {
 // Every branch routes by event.Session: this is what keeps a subagent's
 // output out of its parent's view.
 func (t *tree) apply(e client.Event) bool {
+	if e.Type == client.EventLagged {
+		// Events went missing — the server's buffer overflowed, or the
+		// connection was re-established. Nothing here can say which ones, so
+		// the next snapshot tells the interface to refetch what it shows.
+		t.resync = true
+		return true
+	}
 	sessionID := e.Session
 	if sessionID == "" {
 		return false
@@ -229,6 +243,10 @@ func (t *tree) apply(e client.Event) bool {
 		node.Busy = false
 		node.Waiting = ""
 		node.resetStreams()
+		// Tool states are only meaningful while the turn runs. Left in
+		// place they accumulate for the life of the process, and the whole
+		// map is copied into every snapshot.
+		node.Tools = map[string]ToolState{}
 		t.dirty[sessionID] = true
 		return true
 	case "session.next.run.failed":
@@ -382,8 +400,10 @@ func (t *tree) snapshot(dropped int) Snapshot {
 		Sessions:      make(map[string]*SessionNode, len(t.sessions)),
 		Dirty:         make(map[string]bool, len(t.dirty)),
 		Dropped:       dropped,
+		Resync:        t.resync,
 		ReceivedBytes: t.receivedBytes,
 	}
+	t.resync = false
 	for id, node := range t.sessions {
 		out.Sessions[id] = node.clone()
 	}

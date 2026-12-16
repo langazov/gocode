@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // A fake language server, run as a subprocess of the test binary.
@@ -18,6 +19,24 @@ import (
 // framing, which is where a client like this actually goes wrong. It stands in
 // for test/fixture/lsp/fake-lsp-server.js on the TypeScript side.
 const fakeServerEnv = "GOCODE_LSP_FAKE_SERVER"
+
+// fakeServerLogEnv names a file the fake appends to: "start" each time a
+// process starts and "close <uri>" for each didClose, so a test can count
+// spawns and see which documents the client closed.
+const fakeServerLogEnv = "GOCODE_LSP_FAKE_SERVER_LOG"
+
+func fakeServerLog(line string) {
+	path := os.Getenv(fakeServerLogEnv)
+	if path == "" {
+		return
+	}
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return
+	}
+	defer file.Close()
+	fmt.Fprintln(file, line)
+}
 
 // TestMain lets the test binary re-exec itself as the fake server.
 func TestMain(m *testing.M) {
@@ -36,6 +55,7 @@ func fakeServerCommand() ([]string, map[string]string, string) {
 func runFakeServer(mode string) {
 	reader := bufio.NewReader(os.Stdin)
 	writer := os.Stdout
+	fakeServerLog("start")
 
 	send := func(message any) {
 		payload, _ := json.Marshal(message)
@@ -78,7 +98,26 @@ func runFakeServer(mode string) {
 					},
 				},
 			})
+		case "initialized":
+			if mode == "stop-reading" {
+				// Handshake done, then never read stdin again: the next
+				// message larger than the pipe buffer blocks the client.
+				time.Sleep(time.Hour)
+			}
+		case "textDocument/didClose":
+			var params struct {
+				TextDocument struct {
+					URI string `json:"uri"`
+				} `json:"textDocument"`
+			}
+			json.Unmarshal(message.Params, &params)
+			delete(openText, params.TextDocument.URI)
+			fakeServerLog("close " + params.TextDocument.URI)
 		case "textDocument/didOpen", "textDocument/didChange":
+			if mode == "crash-on-open" {
+				// Starts fine and dies on its first real request.
+				os.Exit(1)
+			}
 			var params struct {
 				TextDocument struct {
 					URI  string `json:"uri"`

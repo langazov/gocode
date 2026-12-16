@@ -5,12 +5,17 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
+	"time"
 
 	"github.com/langazov/gocode-go/internal/agent"
+	"github.com/langazov/gocode-go/internal/auth"
 	"github.com/langazov/gocode-go/internal/background"
 	"github.com/langazov/gocode-go/internal/command"
 	"github.com/langazov/gocode-go/internal/config"
@@ -53,21 +58,81 @@ const defaultContextLimit = 200000
 
 // lazyProvider resolves the stream client per request's provider, so model
 // switches (session model, dialog picks) always hit the right endpoint with
-// the right credentials. Resolution is lazy and cached per provider.
+// the right credentials. Resolution is lazy and cached per provider — but
+// only for as long as the credential it was built from is still the one to
+// use; see fresh.
 type lazyProvider struct {
 	config *config.Config
 
-	mu      sync.Mutex
-	clients map[string]llm.StreamClient
-	errs    map[string]error
+	mu       sync.Mutex
+	resolved map[string]resolvedProvider
 }
+
+// resolvedProvider is one provider's cached client, or the error resolving it
+// produced.
+type resolvedProvider struct {
+	client llm.StreamClient
+	err    error
+	at     time.Time
+	// credential identifies the stored credential the client was built
+	// from. An OAuth access token is baked into the client at resolve time,
+	// so when the stored one changes the client is holding a dead token.
+	credential string
+}
+
+const (
+	// providerErrorTTL is how long a failed resolution is remembered. Long
+	// enough that a turn's retries do not each repeat it, short enough that
+	// a transient failure — or signing in — is picked up without a restart.
+	providerErrorTTL = 15 * time.Second
+	// providerResolveTimeout bounds one resolution. It runs under the lock
+	// every session's request passes through, and its network calls (a token
+	// refresh, a model listing) carry no timeout of their own.
+	providerResolveTimeout = 45 * time.Second
+	// providerRefreshRetry spaces out re-resolutions while a token is inside
+	// its refresh window but the refresh keeps failing.
+	providerRefreshRetry = 30 * time.Second
+)
 
 func newLazyProvider(cfg *config.Config) *lazyProvider {
 	return &lazyProvider{
-		config:  cfg,
-		clients: map[string]llm.StreamClient{},
-		errs:    map[string]error{},
+		config:   cfg,
+		resolved: map[string]resolvedProvider{},
 	}
+}
+
+// credentialIdentity reads the provider's stored credential and returns a
+// value that changes whenever the credential does, plus whether it is an
+// OAuth token due for renewal.
+func credentialIdentity(providerID string) (identity string, needsRefresh bool) {
+	info, err := auth.Get(providerID)
+	if err != nil || info == nil {
+		return "", false
+	}
+	return strings.Join([]string{info.Type, info.Access, info.Key, info.Token}, "\x00"), auth.NeedsRefresh(*info)
+}
+
+// fresh reports whether a cached resolution can still be used.
+//
+// It used to be unconditional: the first resolution, error included, was kept
+// for the life of the process. A long-running server therefore answered 401
+// to every request once its OAuth token expired, and a provider that failed
+// to resolve once — a network blip at startup, or simply not being signed in
+// yet — stayed broken until restart.
+func (cached resolvedProvider) fresh(identity string, needsRefresh bool) bool {
+	if cached.credential != identity {
+		// Signed in, signed out, or renewed by another gocode process.
+		return false
+	}
+	if cached.err != nil {
+		return time.Since(cached.at) < providerErrorTTL
+	}
+	if needsRefresh {
+		// Resolving renews the token. If that keeps failing the stored
+		// credential does not change, so pace the attempts.
+		return time.Since(cached.at) < providerRefreshRetry
+	}
+	return true
 }
 
 func (l *lazyProvider) Stream(ctx context.Context, request llm.Request, emit func(llm.StreamEvent)) error {
@@ -84,12 +149,16 @@ func (l *lazyProvider) Stream(ctx context.Context, request llm.Request, emit fun
 func (l *lazyProvider) forProvider(providerID string) (llm.StreamClient, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if client, ok := l.clients[providerID]; ok {
-		return client, l.errs[providerID]
+	identity, needsRefresh := credentialIdentity(providerID)
+	if cached, ok := l.resolved[providerID]; ok && cached.fresh(identity, needsRefresh) {
+		return cached.client, cached.err
 	}
-	client, err := resolveProvider(context.Background(), providerID, l.config)
-	l.clients[providerID] = client
-	l.errs[providerID] = err
+	ctx, cancel := context.WithTimeout(context.Background(), providerResolveTimeout)
+	defer cancel()
+	client, err := resolveProvider(ctx, providerID, l.config)
+	// Read again: resolving may itself have renewed and stored the token.
+	identity, _ = credentialIdentity(providerID)
+	l.resolved[providerID] = resolvedProvider{client: client, err: err, at: time.Now(), credential: identity}
 	return client, err
 }
 
@@ -206,6 +275,58 @@ func (s *stack) Close() error {
 		return nil
 	}
 	return s.Database.Close()
+}
+
+// shutdownGrace bounds Shutdown. Teardown talks to child processes, and a
+// wedged one must not turn quitting into a hang.
+const shutdownGrace = 5 * time.Second
+
+// Shutdown is the exit path of a long-running command (the TUI, serve, web):
+// it stops everything Close does plus the children Close leaves to process
+// exit. That exit does not actually reclaim them — a language server or a
+// stdio MCP server whose parent dies is re-parented, not killed, and some
+// keep running — so they are stopped here, and the database is closed so its
+// WAL is checkpointed rather than left for the next start to replay.
+func (s *stack) Shutdown() {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if s.Plugins != nil {
+			_ = s.Plugins.Close(context.Background())
+		}
+		if s.MCP != nil {
+			s.MCP.Close()
+		}
+		if s.LSP != nil {
+			s.LSP.Shutdown()
+		}
+		if !s.borrowedDB && s.Database != nil {
+			_ = s.Database.Close()
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(shutdownGrace):
+		global.LogBackground("shutdown: teardown still running after %s; exiting anyway", shutdownGrace)
+	}
+}
+
+// signalContext returns a context cancelled by SIGINT or SIGTERM, for the
+// headless commands. The TUI does not use it: Bubble Tea owns the terminal's
+// signals while it runs.
+func signalContext() (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+}
+
+// serverHandler wraps a network-facing route tree with basic auth when
+// GOCODE_SERVER_PASSWORD is set. Only serve and web use it; the TUI's own
+// loopback server is reached by an in-process client that sends none.
+func serverHandler(handler http.Handler) http.Handler {
+	password := flag.ServerPassword()
+	if password == "" {
+		return handler
+	}
+	return server.BasicAuth(handler, flag.ServerUsername(), password)
 }
 
 // resolveModelFlag applies precedence: explicit flag wins, then config,
