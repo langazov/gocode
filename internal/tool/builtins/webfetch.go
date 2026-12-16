@@ -15,6 +15,8 @@ const (
 	defaultWebFetchSecs = 30
 	maxWebFetchTimeout  = 120
 	webFetchUserAgent   = "gocode-go/1.0"
+
+	webFetchTruncationNote = "\n\n[Response truncated: the body exceeded 5 MB and only the first 5 MB was read.]"
 )
 
 type WebFetchTool struct {
@@ -91,15 +93,26 @@ func (t *WebFetchTool) Execute(ctx context.Context, input map[string]any) (strin
 		return "", fmt.Errorf("Unable to fetch %s (status %d)", url, res.StatusCode)
 	}
 
-	limited := io.LimitReader(res.Body, maxWebFetchBytes)
+	// One byte past the cap is what tells a body that was cut apart from one
+	// that happened to end exactly at the cap.
+	limited := io.LimitReader(res.Body, maxWebFetchBytes+1)
 	body, err := io.ReadAll(limited)
 	if err != nil {
 		return "", fmt.Errorf("Unable to read response from %s", url)
+	}
+	truncated := len(body) > maxWebFetchBytes
+	if truncated {
+		body = body[:maxWebFetchBytes]
 	}
 	contentType := res.Header.Get("Content-Type")
 	text := string(body)
 	if format != "html" && looksLikeHTML(contentType, text) {
 		text = stripHTML(text)
+	}
+	if truncated {
+		// Without the note the model reads a page that stops mid-sentence as
+		// the whole page and reasons from an incomplete document.
+		text += webFetchTruncationNote
 	}
 	return text, nil
 }
@@ -127,34 +140,35 @@ func looksLikeHTML(contentType, body string) bool {
 // stripHTML removes tags and skips script/style bodies, decoding common HTML
 // entities. It is a lightweight fallback for environments without a full
 // HTML-to-markdown pipeline.
+//
+// Every comparison looks only at the bytes it needs. An earlier version
+// lowercased the whole remaining document at each '<' to test a seven-byte
+// prefix, which made a tag-dense page of a few megabytes cost gigabytes of
+// copying inside a tool call that cannot be interrupted.
 func stripHTML(input string) string {
 	var out strings.Builder
+	out.Grow(len(input))
 	inTag := false
-	skipUntil := ""
 	i := 0
 	for i < len(input) {
-		if skipUntil != "" {
-			idx := strings.Index(strings.ToLower(input[i:]), skipUntil)
-			if idx == -1 {
-				break
-			}
-			i += idx + len(skipUntil)
-			skipUntil = ""
-			continue
-		}
 		c := input[i]
 		if c == '<' {
-			lower := strings.ToLower(input[i:])
-			if strings.HasPrefix(lower, "<script") {
-				skipUntil = "</script>"
-				inTag = false
-				i++
-				continue
+			closing := ""
+			switch {
+			case hasPrefixFold(input[i:], "<script"):
+				closing = "</script>"
+			case hasPrefixFold(input[i:], "<style"):
+				closing = "</style>"
 			}
-			if strings.HasPrefix(lower, "<style") {
-				skipUntil = "</style>"
+			if closing != "" {
+				// The body of a script or style element is not text. An
+				// element that never closes swallows the rest of the page.
+				end := indexFold(input[i+1:], closing)
+				if end == -1 {
+					break
+				}
+				i += 1 + end + len(closing)
 				inTag = false
-				i++
 				continue
 			}
 			inTag = true
@@ -173,6 +187,43 @@ func stripHTML(input string) string {
 	}
 	decoded := html.UnescapeString(out.String())
 	return collapseWhitespace(decoded)
+}
+
+// hasPrefixFold reports whether s starts with prefix, ignoring ASCII case.
+// prefix must already be lowercase.
+func hasPrefixFold(s, prefix string) bool {
+	if len(s) < len(prefix) {
+		return false
+	}
+	for i := 0; i < len(prefix); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != prefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// indexFold returns the index of the first ASCII-case-insensitive occurrence
+// of needle in s, or -1. needle must be lowercase and start with a byte that
+// has no case ('<' here), so the scan can jump between candidates with
+// IndexByte instead of comparing at every offset.
+func indexFold(s, needle string) int {
+	offset := 0
+	for {
+		at := strings.IndexByte(s[offset:], needle[0])
+		if at == -1 {
+			return -1
+		}
+		offset += at
+		if hasPrefixFold(s[offset:], needle) {
+			return offset
+		}
+		offset++
+	}
 }
 
 func collapseWhitespace(input string) string {

@@ -230,8 +230,12 @@ func (a *App) renderMessageCached(message client.Message, isLast bool) (string, 
 // which their own mutation sites bump.
 func (a *App) renderSignature(message client.Message, isLast bool) uint64 {
 	h := fnv.New64a()
-	h.Write(message.Data)
 	var scalars [8]byte
+	// The data's own hash is memoized (decode_cache.go); hashing the bytes
+	// here meant re-reading every visible message, megabytes of tool output
+	// and inline images included, on every frame.
+	binary.LittleEndian.PutUint64(scalars[:], dataHash(message.Data))
+	h.Write(scalars[:])
 	binary.LittleEndian.PutUint64(scalars[:], uint64(a.contentWidth()))
 	h.Write(scalars[:])
 	binary.LittleEndian.PutUint64(scalars[:], a.renderEpoch)
@@ -272,7 +276,7 @@ func (a *App) renderMessage(message client.Message, isLast bool) (string, []reas
 		}
 		return a.userBlock(message, data), nil, nil, nil
 	case "assistant":
-		data, err := client.DecodeAssistant(message.Data)
+		data, err := decodeAssistant(message.Data)
 		if err != nil {
 			return "", nil, nil, nil
 		}
@@ -1109,7 +1113,7 @@ func (a *App) taskRow(id string, state *toolState, icon, label string) (string, 
 		if message.Type != "assistant" {
 			continue
 		}
-		data, err := client.DecodeAssistant(message.Data)
+		data, err := decodeAssistant(message.Data)
 		if err != nil {
 			continue
 		}
@@ -1217,7 +1221,7 @@ func childRunDuration(messages []client.Message) string {
 				firstUser = message.TimeCreated
 			}
 		case "assistant":
-			data, err := client.DecodeAssistant(message.Data)
+			data, err := decodeAssistant(message.Data)
 			if err != nil {
 				continue
 			}

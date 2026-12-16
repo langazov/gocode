@@ -85,6 +85,7 @@ func runRootTui(a *clix.Args) error {
 		listener.Close()
 		return err
 	}
+	defer stack.Shutdown()
 	themeName := tui.ResolveStartupTheme(stack.Config.Theme, tui.ThemeStatePath())
 	applyPermissionBypass(stack.Runner, stack.PermissionEngine, auto, bypass)
 	if agentID := a.String("agent"); agentID != "" {

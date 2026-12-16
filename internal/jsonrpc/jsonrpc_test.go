@@ -3,7 +3,9 @@ package jsonrpc
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"strings"
 	"testing"
 	"time"
 )
@@ -211,3 +213,104 @@ var errTest = &testError{}
 type testError struct{}
 
 func (*testError) Error() string { return "boom" }
+
+// The length header is the peer's claim. An absurd one must end the read with
+// an error rather than size a buffer — a makeslice panic, or gigabytes
+// allocated before a byte of body arrives.
+func TestOversizedContentLengthIsRejected(t *testing.T) {
+	for _, header := range []string{
+		"Content-Length: 99999999999999\r\n\r\n",
+		"Content-Length: 4611686018427387904\r\n\r\n",
+	} {
+		conn := NewConn(nopWriteCloser{}, strings.NewReader(header))
+		if _, err := conn.readMessage(); err == nil || !strings.Contains(err.Error(), "exceeds") {
+			t.Fatalf("%q: want a size error, got %v", strings.TrimSpace(header), err)
+		}
+	}
+}
+
+type nopWriteCloser struct{}
+
+func (nopWriteCloser) Write(p []byte) (int, error) { return len(p), nil }
+func (nopWriteCloser) Close() error                { return nil }
+
+// stuckWriter stands in for a pipe to a peer that has stopped reading: Write
+// blocks until the writer is closed, exactly as a write into a full pipe does.
+type stuckWriter struct {
+	closed chan struct{}
+}
+
+func newStuckWriter() *stuckWriter { return &stuckWriter{closed: make(chan struct{})} }
+
+func (w *stuckWriter) Write([]byte) (int, error) {
+	<-w.closed
+	return 0, io.ErrClosedPipe
+}
+
+func (w *stuckWriter) Close() error {
+	select {
+	case <-w.closed:
+	default:
+		close(w.closed)
+	}
+	return nil
+}
+
+// A Call whose request cannot be written must still end when its context
+// does. Before the write moved off the caller's goroutine, the context was
+// only consulted after the write returned, which for a peer that never reads
+// is never.
+func TestCallReturnsWhenWriteIsBlocked(t *testing.T) {
+	reader, peer := io.Pipe()
+	defer peer.Close()
+	writer := newStuckWriter()
+	conn := NewConn(writer, reader)
+	go conn.Listen()
+	defer conn.Shutdown(ErrClosed)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- conn.Call(ctx, "slow", nil, nil) }()
+
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Call = %v, want the context's deadline error", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Call stayed blocked on a write the peer never read")
+	}
+}
+
+// With a write timeout set, a write the peer never reads shuts the connection
+// down instead of holding the write lock forever: the blocked write and the
+// writers queued behind it all return, and Done reports the death.
+func TestWriteTimeoutShutsConnectionDown(t *testing.T) {
+	reader, peer := io.Pipe()
+	defer peer.Close()
+	conn := NewConn(newStuckWriter(), reader)
+	conn.SetWriteTimeout(50 * time.Millisecond)
+	go conn.Listen()
+	defer conn.Shutdown(ErrClosed)
+
+	results := make(chan error, 2)
+	go func() { results <- conn.Notify("first", nil) }()
+	go func() { results <- conn.Notify("queued", nil) }()
+
+	for i := 0; i < 2; i++ {
+		select {
+		case err := <-results:
+			if !errors.Is(err, ErrWriteTimeout) {
+				t.Fatalf("Notify = %v, want ErrWriteTimeout", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Notify stayed blocked past the write timeout")
+		}
+	}
+	select {
+	case <-conn.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("Done was not closed after the write timeout shut the connection down")
+	}
+}

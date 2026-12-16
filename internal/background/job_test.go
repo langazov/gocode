@@ -3,6 +3,8 @@ package background
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -178,5 +180,45 @@ func TestJobOutlivesCallerContext(t *testing.T) {
 	waitClosed(t, registry.Done("job_detached"), 5*time.Second, "job settle")
 	if info, _ := registry.Get("job_detached"); info.Output != "survived" {
 		t.Fatalf("unexpected result: %+v", info)
+	}
+}
+
+// Finished jobs keep their output; without a bound a long-lived server holds
+// the result of every job it ever ran.
+func TestFinishedJobsArePruned(t *testing.T) {
+	registry := NewRegistry()
+	const total = maxSettledJobs + 40
+	for i := 0; i < total; i++ {
+		id := fmt.Sprintf("job_%04d", i)
+		registry.Start(context.Background(), StartInput{ID: id, Run: func(context.Context) (string, error) { return "out", nil }})
+		<-registry.Done(id)
+	}
+	if got := len(registry.List()); got > maxSettledJobs {
+		t.Fatalf("%d jobs retained, want at most %d", got, maxSettledJobs)
+	}
+	if _, ok := registry.Get("job_0000"); ok {
+		t.Fatal("the oldest finished job was not forgotten")
+	}
+	if info, ok := registry.Get(fmt.Sprintf("job_%04d", total-1)); !ok || info.Output != "out" {
+		t.Fatal("the newest finished job lost its result")
+	}
+}
+
+// A job whose Run panics must still settle, or everything waiting on Done
+// waits forever — and the process must survive it.
+func TestPanickingJobSettlesAsError(t *testing.T) {
+	// The recovered panic is written to the log file; keep it out of the
+	// real one.
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	registry := NewRegistry()
+	registry.Start(context.Background(), StartInput{ID: "boom", Run: func(context.Context) (string, error) { panic("kaboom") }})
+	select {
+	case <-registry.Done("boom"):
+	case <-time.After(5 * time.Second):
+		t.Fatal("a panicking job never settled")
+	}
+	info, _ := registry.Get("boom")
+	if info.Status != StatusError || !strings.Contains(info.Err, "kaboom") {
+		t.Fatalf("status %q err %q", info.Status, info.Err)
 	}
 }

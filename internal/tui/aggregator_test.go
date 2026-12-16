@@ -327,3 +327,18 @@ func TestDiscardedStepDropsItsBuffers(t *testing.T) {
 		t.Fatalf("the retracted step left buffers behind: %v %v", node.Text, node.Reasoning)
 	}
 }
+
+// A gap in the event stream cannot be attributed to a session, so it has to
+// surface as its own flag — and only on the snapshot that follows it.
+func TestLaggedEventRequestsOneResync(t *testing.T) {
+	state := newTree()
+	if !state.apply(client.Event{Type: client.EventLagged}) {
+		t.Fatal("a lagged event must produce a snapshot")
+	}
+	if !state.snapshot(0).Resync {
+		t.Fatal("snapshot after a lagged event does not ask for a resync")
+	}
+	if state.snapshot(0).Resync {
+		t.Fatal("resync flag survived into the next snapshot")
+	}
+}

@@ -368,16 +368,29 @@ func (s *Service) Rename(ctx context.Context, sessionID, title string) error {
 	return nil
 }
 
-// Delete removes a session and its dependent rows via cascade.
+// Delete removes a session, its dependent rows via cascade, and its event
+// log.
+//
+// The event log is keyed by aggregate, not by a foreign key to the session,
+// so the cascade does not reach it. Deleting only the session row left every
+// event the session ever recorded — the larger half of what it stores — in
+// the database for good, with nothing left that could read or remove it.
+// event_sequence is the parent the events do cascade from.
 func (s *Service) Delete(ctx context.Context, sessionID string) error {
-	res, err := s.DB.Exec(ctx, `DELETE FROM session WHERE id = ?`, sessionID)
-	if err != nil {
+	return s.DB.Transaction(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `DELETE FROM session WHERE id = ?`, sessionID)
+		if err != nil {
+			return err
+		}
+		if affected, _ := res.RowsAffected(); affected == 0 {
+			return notFound(sessionID)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM event WHERE aggregate_id = ?`, sessionID); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `DELETE FROM event_sequence WHERE aggregate_id = ?`, sessionID)
 		return err
-	}
-	if affected, _ := res.RowsAffected(); affected == 0 {
-		return notFound(sessionID)
-	}
-	return nil
+	})
 }
 
 // SetModel pins a model on the session row; the runner resolves it first.

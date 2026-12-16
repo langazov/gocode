@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/langazov/gocode-go/internal/installation"
 )
@@ -200,3 +201,45 @@ type codedTestError struct{ code int }
 
 func (e *codedTestError) Error() string { return "database is locked" }
 func (e *codedTestError) Code() int     { return e.code }
+
+// A panic inside a transaction body must not leave the transaction open: it
+// holds SQLite's write lock, so a caller that recovers the panic would find
+// every later write blocked behind it.
+func TestTransactionRollsBackOnPanic(t *testing.T) {
+	ctx := context.Background()
+	database, err := OpenAndMigrate(ctx, filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { database.Close() })
+
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected the panic to propagate")
+			}
+		}()
+		_ = database.Transaction(ctx, func(tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO data_migration (name, time_completed) VALUES ('panicked', 1)`); err != nil {
+				t.Fatal(err)
+			}
+			panic("projector blew up")
+		})
+	}()
+
+	writeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if _, err := database.Exec(writeCtx,
+		`INSERT INTO data_migration (name, time_completed) VALUES ('after', 2)`); err != nil {
+		t.Fatalf("write after a panicked transaction: %v", err)
+	}
+	var count int
+	if err := database.QueryRow(ctx,
+		`SELECT count(*) FROM data_migration WHERE name = 'panicked'`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatal("the panicked transaction's write was committed")
+	}
+}

@@ -1,6 +1,7 @@
 package vcs
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -70,7 +71,7 @@ func TestStatusClassifiesAndUnquotes(t *testing.T) {
 	write(t, dir, "added.txt", "new\n")
 	write(t, dir, "nested/deep/file.txt", "new\n")
 
-	items := Status(dir)
+	items := Status(context.Background(), dir)
 	byFile := map[string]Item{}
 	for _, item := range items {
 		byFile[item.File] = item
@@ -94,7 +95,7 @@ func TestStatusUnquotesNonASCIIPaths(t *testing.T) {
 	// A non-ASCII path makes porcelain quote it: "i\303\251n.txt".
 	write(t, dir, "ién.txt", "content\n")
 
-	items := Status(dir)
+	items := Status(context.Background(), dir)
 	found := false
 	for _, item := range items {
 		if item.File == "ién.txt" {
@@ -112,10 +113,10 @@ func TestStatusUnquotesNonASCIIPaths(t *testing.T) {
 
 func TestBranchAndHasHead(t *testing.T) {
 	dir := repo(t)
-	if Branch(dir) != "main" {
-		t.Fatalf("branch = %q, want main", Branch(dir))
+	if Branch(context.Background(), dir) != "main" {
+		t.Fatalf("branch = %q, want main", Branch(context.Background(), dir))
 	}
-	if !HasHead(dir) {
+	if !HasHead(context.Background(), dir) {
 		t.Fatal("HasHead = false in a repository with a commit")
 	}
 
@@ -123,7 +124,7 @@ func TestBranchAndHasHead(t *testing.T) {
 	gitRun(t, fresh, "init", "-q", "--initial-branch=main")
 	gitRun(t, fresh, "config", "user.email", "test@example.com")
 	gitRun(t, fresh, "config", "user.name", "Test")
-	if HasHead(fresh) {
+	if HasHead(context.Background(), fresh) {
 		t.Fatal("HasHead = true in a repository with no commits")
 	}
 }
@@ -137,7 +138,7 @@ func TestDefaultBranchPrefersRemoteHead(t *testing.T) {
 	gitRun(t, dir, "push", "-q", "origin", "main")
 	gitRun(t, dir, "remote", "set-head", "origin", "main")
 
-	base, ok := DefaultBranch(dir)
+	base, ok := DefaultBranch(context.Background(), dir)
 	if !ok || base.Name != "main" || base.Ref != "origin/main" {
 		t.Fatalf("DefaultBranch = %+v ok=%v, want main/origin/main", base, ok)
 	}
@@ -145,7 +146,7 @@ func TestDefaultBranchPrefersRemoteHead(t *testing.T) {
 
 func TestDefaultBranchFallsBackToConfiguredThenMainMaster(t *testing.T) {
 	dir := repo(t) // main exists locally, no remote
-	base, ok := DefaultBranch(dir)
+	base, ok := DefaultBranch(context.Background(), dir)
 	if !ok || base.Name != "main" {
 		t.Fatalf("DefaultBranch = %+v ok=%v, want main", base, ok)
 	}
@@ -157,7 +158,7 @@ func TestDefaultBranchFallsBackToConfiguredThenMainMaster(t *testing.T) {
 	write(t, master, "a.txt", "a\n")
 	gitRun(t, master, "add", ".")
 	gitRun(t, master, "commit", "-q", "-m", "initial")
-	base, ok = DefaultBranch(master)
+	base, ok = DefaultBranch(context.Background(), master)
 	if !ok || base.Name != "master" {
 		t.Fatalf("DefaultBranch = %+v ok=%v, want master", base, ok)
 	}
@@ -173,7 +174,7 @@ func TestDiffWorkingTreeCoversAllStatuses(t *testing.T) {
 	// committed.txt is deleted; recreate a modified state instead.
 	write(t, dir, "committed.txt", "line one changed\n")
 
-	files := DiffWorkingTree(dir, patchOptions{})
+	files := DiffWorkingTree(context.Background(), dir, patchOptions{})
 	byFile := map[string]FileDiff{}
 	for _, file := range files {
 		byFile[file.File] = file
@@ -206,7 +207,7 @@ func TestDiffWorkingTreeInFreshRepository(t *testing.T) {
 	gitRun(t, dir, "config", "user.name", "Test")
 	write(t, dir, "only.txt", "content\n")
 
-	files := DiffWorkingTree(dir, patchOptions{})
+	files := DiffWorkingTree(context.Background(), dir, patchOptions{})
 	if len(files) != 1 || files[0].File != "only.txt" || files[0].Status != StatusAdded {
 		t.Fatalf("fresh repository diff = %+v", files)
 	}
@@ -224,7 +225,7 @@ func TestDiffBranchAgainstDefault(t *testing.T) {
 
 	// On the default branch itself the branch diff is empty.
 	gitRun(t, dir, "checkout", "-q", "main")
-	if files := DiffBranch(dir, patchOptions{}); len(files) != 0 {
+	if files := DiffBranch(context.Background(), dir, patchOptions{}); len(files) != 0 {
 		t.Fatalf("branch diff on the default branch = %+v, want empty", files)
 	}
 
@@ -234,7 +235,7 @@ func TestDiffBranchAgainstDefault(t *testing.T) {
 	gitRun(t, dir, "add", ".")
 	gitRun(t, dir, "commit", "-q", "-m", "feature")
 
-	files := DiffBranch(dir, patchOptions{})
+	files := DiffBranch(context.Background(), dir, patchOptions{})
 	byFile := map[string]FileDiff{}
 	for _, file := range files {
 		byFile[file.File] = file
@@ -255,7 +256,7 @@ func TestDiffBranchEmptyWithoutDefaultBranch(t *testing.T) {
 	// empty rather than error.
 	gitRun(t, dir, "branch", "-m", "trunk")
 	gitRun(t, dir, "checkout", "-q", "--detach")
-	if files := DiffBranch(dir, patchOptions{}); files != nil {
+	if files := DiffBranch(context.Background(), dir, patchOptions{}); files != nil {
 		t.Fatalf("DiffBranch without a default branch = %+v, want nil", files)
 	}
 }
@@ -266,7 +267,7 @@ func TestDiffBinaryFileReportsEmptyPatch(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "blob.bin"), binary, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	files := DiffWorkingTree(dir, patchOptions{})
+	files := DiffWorkingTree(context.Background(), dir, patchOptions{})
 	for _, file := range files {
 		if file.File == "blob.bin" {
 			if file.Additions != 0 || file.Deletions != 0 {
@@ -297,7 +298,7 @@ func TestDiffTotalCapTripsToEmptyPatches(t *testing.T) {
 	}
 
 	opts := patchOptions{MaxOutputBytes: 1024}
-	files := DiffWorkingTree(dir, opts)
+	files := DiffWorkingTree(context.Background(), dir, opts)
 	if len(files) == 0 {
 		t.Fatal("capped diff produced nothing")
 	}

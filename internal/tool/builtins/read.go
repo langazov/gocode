@@ -1,7 +1,6 @@
 package builtins
 
 import (
-	"bufio"
 	"context"
 	"fmt"
 	"io"
@@ -86,9 +85,9 @@ func (t *ReadTool) Execute(ctx context.Context, input map[string]any) (string, e
 		if err != nil {
 			return "", fmt.Errorf("Unable to read %s", path)
 		}
-		return readLines(strings.NewReader(content), target, offset, limit)
+		return readLines(ctx, strings.NewReader(content), target, offset, limit)
 	}
-	return readFile(target, offset, limit)
+	return readFile(ctx, target, offset, limit)
 }
 
 func listDirectory(dir string, offset, limit int) (string, error) {
@@ -116,33 +115,50 @@ func listDirectory(dir string, offset, limit int) (string, error) {
 	return strings.Join(names[start:end], "\n"), nil
 }
 
-func readFile(path string, offset, limit int) (string, error) {
+func readFile(ctx context.Context, path string, offset, limit int) (string, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return "", fmt.Errorf("Unable to read %s", path)
 	}
 	defer file.Close()
-	return readLines(file, path, offset, limit)
+	return readLines(ctx, file, path, offset, limit)
 }
 
 // readLines renders the numbered window of lines the read tool returns.
-func readLines(source io.Reader, path string, offset, limit int) (string, error) {
-	scanner := bufio.NewScanner(source)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+//
+// It stops at the end of the window. The output never reports the file's
+// total line count, so reading on to EOF only made the first page of a
+// multi-gigabyte log cost a scan of the whole log.
+func readLines(ctx context.Context, source io.Reader, path string, offset, limit int) (string, error) {
+	// One byte past the display cap is enough to know a line was cut; the
+	// rest of an overlong line is discarded as it is read, so a file that is
+	// a single enormous line costs a few kilobytes rather than its own size.
+	lines := newLineReader(source, maxLineLength+1)
 	var out strings.Builder
 	line := 1
-	for scanner.Scan() {
-		if line >= offset && line < offset+limit {
-			text := scanner.Text()
-			if len(text) > maxLineLength {
-				text = text[:maxLineLength] + "... (line truncated)"
+	for line < offset+limit {
+		text, _, err := lines.next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return "", fmt.Errorf("Unable to read %s", path)
+		}
+		if line%1024 == 0 {
+			// Skipping to a large offset reads everything before it.
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return "", ctxErr
 			}
-			fmt.Fprintf(&out, "%d: %s\n", line, text)
+		}
+		if line >= offset {
+			suffix := ""
+			if len(text) > maxLineLength {
+				text = text[:maxLineLength]
+				suffix = "... (line truncated)"
+			}
+			fmt.Fprintf(&out, "%d: %s%s\n", line, text, suffix)
 		}
 		line++
-	}
-	if err := scanner.Err(); err != nil {
-		return "", fmt.Errorf("Unable to read %s", path)
 	}
 	if out.Len() == 0 && offset > 1 && line <= offset {
 		return "", fmt.Errorf("Offset out of range for %s", path)

@@ -157,6 +157,23 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("anthropic: %d %s: %s", e.StatusCode, e.Type, e.Message)
 }
 
+// HTTPStatus implements llm.HTTPStatusError. An error delivered as an event
+// inside a 200 stream has no status of its own, so the two types that mean
+// "the service is struggling, try again" map to the statuses the same
+// condition gets when it is caught before the stream opens.
+func (e *APIError) HTTPStatus() int {
+	if e.StatusCode != 0 {
+		return e.StatusCode
+	}
+	switch e.Type {
+	case "overloaded_error":
+		return 529
+	case "api_error":
+		return http.StatusInternalServerError
+	}
+	return 0
+}
+
 // parseError lowers a failed HTTP exchange to an error, carrying the
 // provider's own retry hint on the one status where waiting is the fix: a 429
 // becomes llm.RateLimitError with the Retry-After the response stated, so the
@@ -320,7 +337,7 @@ func (c *Client) streamHandler(ctx context.Context, req Request, handler StreamH
 	}
 	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		data, _ := io.ReadAll(res.Body)
+		data, _ := io.ReadAll(io.LimitReader(res.Body, llm.MaxErrorBodyBytes))
 		return nil, parseError(res, data)
 	}
 	stream := llm.NewIdleReader(res.Body, llm.StreamIdleTimeout)
@@ -363,7 +380,7 @@ func readSSE(reader io.Reader, handler StreamHandler) (*Response, error) {
 				Index        int          `json:"index"`
 				ContentBlock ContentBlock `json:"content_block"`
 			}
-			if json.Unmarshal([]byte(payload), &e) == nil {
+			if json.Unmarshal([]byte(payload), &e) == nil && validBlockIndex(e.Index) {
 				assembled = grow(assembled, e.Index)
 				assembled[e.Index] = e.ContentBlock
 				// tool_use input arrives via input_json_delta; the full value is
@@ -382,7 +399,7 @@ func readSSE(reader io.Reader, handler StreamHandler) (*Response, error) {
 					PartialJSON string `json:"partial_json"`
 				} `json:"delta"`
 			}
-			if json.Unmarshal([]byte(payload), &e) != nil {
+			if json.Unmarshal([]byte(payload), &e) != nil || !validBlockIndex(e.Index) {
 				continue
 			}
 			assembled = grow(assembled, e.Index)
@@ -404,7 +421,7 @@ func readSSE(reader io.Reader, handler StreamHandler) (*Response, error) {
 			var e struct {
 				Index int `json:"index"`
 			}
-			if json.Unmarshal([]byte(payload), &e) == nil && e.Index < len(assembled) {
+			if json.Unmarshal([]byte(payload), &e) == nil && e.Index >= 0 && e.Index < len(assembled) {
 				block := assembled[e.Index]
 				if block.Type == "tool_use" && handler.OnToolUse != nil {
 					handler.OnToolUse(block.ID, block.Name, block.Input)
@@ -453,6 +470,17 @@ func readSSE(reader io.Reader, handler StreamHandler) (*Response, error) {
 		}
 	}
 	return final, nil
+}
+
+// maxContentBlocks bounds the block index a stream frame may name. The index
+// comes off the wire — from Anthropic, or from any gateway speaking its
+// protocol — and sizes a slice, so a negative one would panic on the index
+// below and a huge one would allocate until the process died. Real responses
+// carry a handful of blocks.
+const maxContentBlocks = 4096
+
+func validBlockIndex(index int) bool {
+	return index >= 0 && index < maxContentBlocks
 }
 
 func grow(blocks []ContentBlock, index int) []ContentBlock {

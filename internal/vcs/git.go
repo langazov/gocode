@@ -8,11 +8,17 @@
 package vcs
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"errors"
+	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // StatusKind is the coarse change classification every surface agrees on
@@ -88,13 +94,30 @@ type patchOptions struct {
 	MaxOutputBytes int64
 }
 
+// gitWaitDelay bounds how long Run waits for git's output pipes after the
+// context has killed it. Without it a child that inherited the pipe (a
+// credential helper, an fsmonitor daemon git just spawned) keeps Run blocked
+// for as long as that child lives, so the timeout would stop git and still
+// not return.
+const gitWaitDelay = 2 * time.Second
+
+// command builds a git invocation that dies with ctx. Every producer in this
+// package answers an HTTP request, and a git that hangs — a lock held by
+// another process, a network filesystem that stopped answering — would
+// otherwise hold that request's goroutine forever.
+func command(ctx context.Context, dir string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = dir
+	cmd.WaitDelay = gitWaitDelay
+	return cmd
+}
+
 // git runs one git command in dir and returns its combined stdout. A
 // non-zero exit is not always an error: the TS wrappers translate specific
 // failures into "absent" (no HEAD, no default branch), so callers pass
 // wantExit=false for those probes and receive ("", exitCode, nil).
-func git(dir string, stdin string, wantExit bool, args ...string) (string, int, error) {
-	cmd := exec.Command("git", args...)
-	cmd.Dir = dir
+func git(ctx context.Context, dir string, stdin string, wantExit bool, args ...string) (string, int, error) {
+	cmd := command(ctx, dir, args...)
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}
@@ -108,6 +131,12 @@ func git(dir string, stdin string, wantExit bool, args ...string) (string, int, 
 	if err != nil && !errors.As(err, &exitErr) {
 		return "", -1, err
 	}
+	if ctxErr := ctx.Err(); err != nil && ctxErr != nil {
+		// Killed by the deadline. Whatever reached stdout before the kill
+		// is a prefix of the answer, and a prefix of a status or numstat
+		// listing parses cleanly into a wrong one.
+		return "", -1, ctxErr
+	}
 	code := 0
 	if err != nil {
 		code = exitErr.ExitCode()
@@ -119,21 +148,21 @@ func git(dir string, stdin string, wantExit bool, args ...string) (string, int, 
 }
 
 // gitOut runs git and returns trimmed stdout, ignoring a non-zero exit.
-func gitOut(dir string, args ...string) string {
-	out, _, _ := git(dir, "", false, args...)
+func gitOut(ctx context.Context, dir string, args ...string) string {
+	out, _, _ := git(ctx, dir, "", false, args...)
 	return strings.TrimSpace(out)
 }
 
 // gitCheck runs git and reports whether it exited zero.
-func gitCheck(dir string, args ...string) bool {
-	_, code, _ := git(dir, "", false, args...)
+func gitCheck(ctx context.Context, dir string, args ...string) bool {
+	_, code, _ := git(ctx, dir, "", false, args...)
 	return code == 0
 }
 
 // gitText runs git and returns trimmed stdout, or "" on a non-zero exit
 // (git/index.ts's `text`+`out` pair).
-func gitText(dir string, args ...string) string {
-	out, code, _ := git(dir, "", false, args...)
+func gitText(ctx context.Context, dir string, args ...string) string {
+	out, code, _ := git(ctx, dir, "", false, args...)
 	if code != 0 {
 		return ""
 	}
@@ -143,8 +172,8 @@ func gitText(dir string, args ...string) string {
 // gitRaw runs git and returns stdout verbatim (no trim) for NUL-delimited
 // record streams, where porcelain's first record legitimately begins with a
 // space (" M file") and a whole-output TrimSpace would corrupt it.
-func gitRaw(dir string, args ...string) string {
-	out, code, _ := git(dir, "", false, args...)
+func gitRaw(ctx context.Context, dir string, args ...string) string {
+	out, code, _ := git(ctx, dir, "", false, args...)
 	if code != 0 {
 		return ""
 	}
@@ -153,8 +182,8 @@ func gitRaw(dir string, args ...string) string {
 
 // gitLines runs git and returns its trimmed, non-empty stdout lines
 // (git/index.ts's `lines`).
-func gitLines(dir string, args ...string) []string {
-	out := gitText(dir, args...)
+func gitLines(ctx context.Context, dir string, args ...string) []string {
+	out := gitText(ctx, dir, args...)
 	if out == "" {
 		return nil
 	}
@@ -175,21 +204,21 @@ func nuls(out string) []string {
 
 // Branch returns the checked-out branch, or "" when detached or outside a
 // repository (Git.branch: `symbolic-ref --quiet --short HEAD`).
-func Branch(dir string) string {
-	return gitText(dir, "symbolic-ref", "--quiet", "--short", "HEAD")
+func Branch(ctx context.Context, dir string) string {
+	return gitText(ctx, dir, "symbolic-ref", "--quiet", "--short", "HEAD")
 }
 
 // HasHead reports whether the repository has any commit (Git.hasHead:
 // `rev-parse --verify HEAD`). A fresh `git init` has none, and "diff against
 // HEAD" must degrade to "untracked files only" there.
-func HasHead(dir string) bool {
-	return gitCheck(dir, "rev-parse", "--verify", "HEAD")
+func HasHead(ctx context.Context, dir string) bool {
+	return gitCheck(ctx, dir, "rev-parse", "--verify", "HEAD")
 }
 
 // MergeBase returns the merge base of base and HEAD, or "" when the two
 // histories are unrelated or the ref is absent (Git.mergeBase).
-func MergeBase(dir, base string) string {
-	return gitText(dir, "merge-base", base, "HEAD")
+func MergeBase(ctx context.Context, dir, base string) string {
+	return gitText(ctx, dir, "merge-base", base, "HEAD")
 }
 
 // DefaultBranch resolves the branch "main branch" diffs compare against,
@@ -200,10 +229,10 @@ func MergeBase(dir, base string) string {
 //
 // The primary remote is origin when present, otherwise the only remote,
 // otherwise upstream, otherwise the first (git/index.ts's `primary`).
-func DefaultBranch(dir string) (Base, bool) {
-	remote := primaryRemote(dir)
+func DefaultBranch(ctx context.Context, dir string) (Base, bool) {
+	remote := primaryRemote(ctx, dir)
 	if remote != "" {
-		head := gitText(dir, "symbolic-ref", "refs/remotes/"+remote+"/HEAD")
+		head := gitText(ctx, dir, "symbolic-ref", "refs/remotes/"+remote+"/HEAD")
 		if head != "" {
 			ref := strings.TrimPrefix(head, "refs/remotes/")
 			if name, ok := strings.CutPrefix(ref, remote+"/"); ok && name != "" {
@@ -212,8 +241,8 @@ func DefaultBranch(dir string) (Base, bool) {
 		}
 	}
 
-	list := localBranches(dir)
-	if name := gitText(dir, "config", "init.defaultBranch"); name != "" {
+	list := localBranches(ctx, dir)
+	if name := gitText(ctx, dir, "config", "init.defaultBranch"); name != "" {
 		for _, branch := range list {
 			if branch == name {
 				return Base{Name: name, Ref: name}, true
@@ -233,8 +262,8 @@ func DefaultBranch(dir string) (Base, bool) {
 // primaryRemote picks the remote whose HEAD names the default branch
 // (git/index.ts's `primary`): origin, else the sole remote, else upstream,
 // else the first listed.
-func primaryRemote(dir string) string {
-	list := gitLines(dir, "remote")
+func primaryRemote(ctx context.Context, dir string) string {
+	list := gitLines(ctx, dir, "remote")
 	for _, name := range []string{"origin", "upstream"} {
 		for _, remote := range list {
 			if remote == name {
@@ -252,14 +281,14 @@ func primaryRemote(dir string) string {
 }
 
 // localBranches lists refs/heads short names (git/index.ts's `refs`).
-func localBranches(dir string) []string {
-	return gitLines(dir, "for-each-ref", "--format=%(refname:short)", "refs/heads")
+func localBranches(ctx context.Context, dir string) []string {
+	return gitLines(ctx, dir, "for-each-ref", "--format=%(refname:short)", "refs/heads")
 }
 
 // Status lists every change including untracked files, unquoted and
 // classified (Git.status: porcelain v1, -z, no renames).
-func Status(dir string) []Item {
-	out := gitRaw(dir, "status", "--porcelain=v1", "--untracked-files=all", "--no-renames", "-z", "--", ".")
+func Status(ctx context.Context, dir string) []Item {
+	out := gitRaw(ctx, dir, "status", "--porcelain=v1", "--untracked-files=all", "--no-renames", "-z", "--", ".")
 	if out == "" {
 		return nil
 	}
@@ -285,8 +314,8 @@ func Status(dir string) []Item {
 // Git.diff (`diff --name-status -z <ref> -- .`). The -z form emits
 // "status\0path\0" pairs (plus an origin path after renames, which
 // --no-renames never produces).
-func NameStatus(dir, ref string) []Item {
-	out := gitRaw(dir, "diff", "--no-ext-diff", "--no-renames", "--name-status", "-z", ref, "--", ".")
+func NameStatus(ctx context.Context, dir, ref string) []Item {
+	out := gitRaw(ctx, dir, "diff", "--no-ext-diff", "--no-renames", "--name-status", "-z", ref, "--", ".")
 	if out == "" {
 		return nil
 	}
@@ -305,8 +334,8 @@ func NameStatus(dir, ref string) []Item {
 // Numstat lists per-file add/delete counts against ref (Git.stats:
 // `diff --numstat -z`), with binary files reporting 0/0 the way the TS
 // producer treats a "-" pair.
-func Numstat(dir, ref string) []Stat {
-	out := gitRaw(dir, "diff", "--no-ext-diff", "--no-renames", "--numstat", "-z", ref, "--", ".")
+func Numstat(ctx context.Context, dir, ref string) []Stat {
+	out := gitRaw(ctx, dir, "diff", "--no-ext-diff", "--no-renames", "--numstat", "-z", ref, "--", ".")
 	return parseNumstat(out)
 }
 
@@ -355,51 +384,102 @@ func parseNumField(field string) int {
 // PatchAll renders one combined patch for every tracked change against ref
 // (Git.patchAll). maxOutputBytes bounds the capture; a truncation means the
 // caller must fall back rather than show a partial diff.
-func PatchAll(dir, ref string, opts patchOptions) PatchResult {
+func PatchAll(ctx context.Context, dir, ref string, opts patchOptions) PatchResult {
 	args := []string{
 		"diff", "--patch", "--no-ext-diff", "--no-renames",
 		"--unified=" + strconv.Itoa(contextLines(opts)),
 		ref, "--", ".",
 	}
-	return gitPatched(dir, args, opts)
+	return gitPatched(ctx, dir, args, opts)
 }
 
 // Patch renders the patch for one tracked file (Git.patch).
-func Patch(dir, ref, file string, opts patchOptions) PatchResult {
+func Patch(ctx context.Context, dir, ref, file string, opts patchOptions) PatchResult {
 	args := []string{
 		"diff", "--patch", "--no-ext-diff", "--no-renames",
 		"--unified=" + strconv.Itoa(contextLines(opts)),
 		ref, "--", file,
 	}
-	return gitPatched(dir, args, opts)
+	return gitPatched(ctx, dir, args, opts)
 }
 
 // PatchUntracked renders the patch for a file git has never seen, diffing
 // against /dev/null (Git.patchUntracked).
-func PatchUntracked(dir, file string, opts patchOptions) PatchResult {
+func PatchUntracked(ctx context.Context, dir, file string, opts patchOptions) PatchResult {
 	args := []string{
 		"diff", "--no-index", "--patch", "--no-ext-diff", "--no-renames",
 		"--unified=" + strconv.Itoa(contextLines(opts)),
 		"--", "/dev/null", file,
 	}
-	return gitPatched(dir, args, opts)
+	return gitPatched(ctx, dir, args, opts)
 }
 
 // StatUntracked counts an untracked file's lines without rendering a patch
-// (Git.statUntracked). Absent or binary yields ok=false.
+// (Git.statUntracked). Absent yields ok=false; binary yields a zero stat.
+//
+// TS asks git (`diff --no-index --numstat -- /dev/null <file>`), one process
+// per untracked file. A fresh checkout with a few thousand untracked files
+// turned one diff request into a few thousand forks for numbers that are a
+// line count, so this reads the file instead and reproduces what numstat
+// reports: every line counted including an unterminated last one, 0/0 for an
+// empty file and for a binary one (git's own test: a NUL in the first 8000
+// bytes), one line for a symlink (git diffs its target path as the content),
+// and no stat for a directory or anything else that is not a file. A test
+// holds each of these against git's own answer.
 func StatUntracked(dir, file string) (Stat, bool) {
-	out, code, _ := git(dir, "", false, "diff", "--no-index", "--numstat", "--", "/dev/null", file)
-	// git diff --no-index exits 1 whenever the files differ, which is the
-	// success case here; only a usage error (2+) means "no stat".
-	if code > 1 {
+	path := filepath.Join(dir, filepath.FromSlash(file))
+	info, err := os.Lstat(path)
+	if err != nil {
 		return Stat{}, false
 	}
-	stats := parseNumstat(out)
-	if len(stats) == 0 {
+	if info.Mode()&os.ModeSymlink != 0 {
+		if target, statErr := os.Stat(path); statErr == nil && target.IsDir() {
+			// --no-index takes a link to a directory for a directory
+			// comparison and fails, so git reports nothing for it.
+			return Stat{}, false
+		}
+		return Stat{File: file, Additions: 1}, true
+	}
+	if !info.Mode().IsRegular() {
+		// Opening a FIFO would block until something wrote to it.
 		return Stat{}, false
 	}
-	return stats[0], true
+	handle, err := os.Open(path)
+	if err != nil {
+		return Stat{}, false
+	}
+	defer handle.Close()
+
+	reader := bufio.NewReaderSize(handle, 64*1024)
+	head, _ := reader.Peek(binarySniffBytes)
+	if bytes.IndexByte(head, 0) != -1 {
+		return Stat{File: file}, true
+	}
+	lines := 0
+	var last byte = '\n'
+	buffer := make([]byte, 64*1024)
+	for {
+		n, readErr := reader.Read(buffer)
+		if n > 0 {
+			lines += bytes.Count(buffer[:n], []byte{'\n'})
+			last = buffer[n-1]
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return Stat{}, false
+		}
+	}
+	if last != '\n' {
+		lines++
+	}
+	return Stat{File: file, Additions: lines}, true
 }
+
+// binarySniffBytes is how much of a file git inspects for a NUL before
+// calling it binary (FIRST_FEW_BYTES in git's xdiff-interface.c).
+const binarySniffBytes = 8000
 
 // contextLines defaults to git's own 3 when unset, mirroring
 // git/index.ts's `options?.context ?? 3`.
@@ -413,9 +493,8 @@ func contextLines(opts patchOptions) int {
 // gitPatched runs a patch command with a bounded capture. --no-index always
 // exits 1 on a difference, so exit codes are advisory here; the truncation
 // flag is what callers branch on.
-func gitPatched(dir string, args []string, opts patchOptions) PatchResult {
-	cmd := exec.Command("git", args...)
-	cmd.Dir = dir
+func gitPatched(ctx context.Context, dir string, args []string, opts patchOptions) PatchResult {
+	cmd := command(ctx, dir, args...)
 	var stdout bytes.Buffer
 	limit := opts.MaxOutputBytes
 	if limit <= 0 {
@@ -426,6 +505,11 @@ func gitPatched(dir string, args []string, opts patchOptions) PatchResult {
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
 	err := cmd.Run()
+	if ctx.Err() != nil {
+		// Killed by the deadline mid-render: what was captured is half a
+		// diff, which is exactly what a truncated result exists to discard.
+		return PatchResult{Truncated: true}
+	}
 	if err != nil && capped.truncated {
 		// The cap killed the pipe before git could finish: that is the
 		// bounded capture working, not a failure to run.
@@ -443,27 +527,32 @@ func gitPatched(dir string, args []string, opts patchOptions) PatchResult {
 
 // limitedBuffer accepts up to limit bytes and reports truncation instead of
 // growing past it, standing in for Bun's maxOutputBytes child-process option.
+//
+// Going over the limit is a write error, not a silent discard. The error is
+// what stops git: os/exec stops copying and closes its end of the pipe, and
+// git dies on its next write. Swallowing the overflow instead left git
+// rendering the rest of a multi-gigabyte patch into a buffer that was
+// throwing every byte away.
 type limitedBuffer struct {
 	buf       *bytes.Buffer
 	limit     int64
 	truncated bool
 }
 
+// errPatchCapped is the write error that ends a capture at its byte cap.
+var errPatchCapped = errors.New("vcs: patch exceeds the output cap")
+
 func (b *limitedBuffer) Write(p []byte) (int, error) {
 	room := b.limit - int64(b.buf.Len())
+	if int64(len(p)) <= room {
+		return b.buf.Write(p)
+	}
+	b.truncated = true
 	if room <= 0 {
-		b.truncated = true
-		return len(p), nil
+		return 0, errPatchCapped
 	}
-	if int64(len(p)) > room {
-		p = p[:room]
-		b.truncated = true
-	}
-	n, err := b.buf.Write(p)
-	if err != nil {
-		return n, err
-	}
-	return n, nil
+	n, _ := b.buf.Write(p[:room])
+	return n, errPatchCapped
 }
 
 // unquoteGitPath decodes git's C-style quoted paths. git quotes any path

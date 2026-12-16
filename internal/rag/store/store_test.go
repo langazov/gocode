@@ -3,10 +3,13 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	chromem "github.com/philippgille/chromem-go"
@@ -464,12 +467,13 @@ func TestVacuumDropsOrphanAndDanglingProjects(t *testing.T) {
 
 	// Orphan: collection on disk, manifest rows gone.
 	s.mu.Lock()
-	for key := range s.manifest {
-		if strings.HasPrefix(key, "orphan\x00") {
-			delete(s.manifest, key)
+	err = s.updateManifest(func(manifest map[string]manifestEntry) {
+		for key := range manifest {
+			if strings.HasPrefix(key, "orphan\x00") {
+				delete(manifest, key)
+			}
 		}
-	}
-	err = s.saveManifest()
+	})
 	s.mu.Unlock()
 	if err != nil {
 		t.Fatal(err)
@@ -523,10 +527,9 @@ func TestVacuumDryRunChangesNothing(t *testing.T) {
 	defer s.Close()
 	putProject(t, s, "orphan", "b.go")
 	s.mu.Lock()
-	for key := range s.manifest {
-		delete(s.manifest, key)
-	}
-	err = s.saveManifest()
+	err = s.updateManifest(func(manifest map[string]manifestEntry) {
+		clear(manifest)
+	})
 	s.mu.Unlock()
 	if err != nil {
 		t.Fatal(err)
@@ -870,5 +873,127 @@ func TestHasProject(t *testing.T) {
 
 	if s.HasProject(ctx, "p1") {
 		t.Error("after DeleteProject, HasProject should be false")
+	}
+}
+
+// Two rag-plugin processes share the default database, one per open project.
+// Each is modelled here by its own Store on the same directory, opened before
+// the other has written anything — so each starts with a manifest that knows
+// nothing of the other's project.
+//
+// The manifest used to be loaded once and written back whole, so the second
+// writer erased the first one's rows: that project then re-embedded from
+// scratch on its next index and showed up as an orphan for Vacuum to delete.
+func TestStoresSharingADatabaseKeepEachOthersManifestRows(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "rag.db")
+	first, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	putProject(t, first, "p1", "a.go")
+	putProject(t, second, "p2", "b.go")
+	putProject(t, first, "p1", "c.go")
+
+	reopened, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for project, want := range map[string]int{"p1": 2, "p2": 1} {
+		hashes, err := reopened.Hashes(ctx, project)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(hashes) != want {
+			t.Errorf("%s has %d manifest rows on disk, want %d: another store's write erased them", project, len(hashes), want)
+		}
+	}
+
+	// first has never been told about p2. Its view of the whole database
+	// must come from disk, or it calls p2 an orphan and Vacuum deletes it.
+	report, err := first.Vacuum(ctx, VacuumOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !report.Empty() {
+		t.Fatalf("a store vacuumed another store's healthy project: %+v", report)
+	}
+	if _, err := os.Stat(second.projectDir("p2")); err != nil {
+		t.Fatalf("p2's collection is gone: %v", err)
+	}
+
+	// A delete is a change to the current manifest too, not a rewrite from
+	// the deleting store's stale copy.
+	if _, err := second.DeleteProject(ctx, "p2"); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err = Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hashes, _ := reopened.Hashes(ctx, "p1"); len(hashes) != 2 {
+		t.Errorf("deleting p2 from one store left p1 with %d rows, want 2", len(hashes))
+	}
+	if hashes, _ := reopened.Hashes(ctx, "p2"); len(hashes) != 0 {
+		t.Errorf("p2 still has %d rows after its deletion", len(hashes))
+	}
+}
+
+// The same guarantee under real contention: every store writes at once, and
+// no row may be lost to a read-modify-write that raced another.
+func TestConcurrentManifestWritersLoseNothing(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("internal/flock has no lock on Windows; writers there are serialized only within a process")
+	}
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "rag.db")
+	const writers, rounds = 6, 8
+
+	var wg sync.WaitGroup
+	errs := make(chan error, writers*rounds)
+	for w := range writers {
+		s, err := Open(ctx, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			project := fmt.Sprintf("project-%d", w)
+			for r := range rounds {
+				id := fmt.Sprintf("chunk-%d", r)
+				errs <- s.Put(ctx, []Record{{
+					ID: id, ProjectID: project, Path: id + ".go", StartLine: 1, EndLine: 2,
+					Content: "x", ContentHash: "h", Embedding: []float32{1, 0, 0},
+				}})
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	reopened, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for w := range writers {
+		project := fmt.Sprintf("project-%d", w)
+		if hashes, _ := reopened.Hashes(ctx, project); len(hashes) != rounds {
+			t.Errorf("%s kept %d of %d rows", project, len(hashes), rounds)
+		}
+	}
+	leftovers, _ := filepath.Glob(filepath.Join(path, "manifest-*.tmp"))
+	if len(leftovers) != 0 {
+		t.Errorf("temp files left behind: %v", leftovers)
 	}
 }

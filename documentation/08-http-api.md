@@ -11,9 +11,19 @@ the TUI can do, a script can do.
 gocode serve --port 4096
 ```
 
-Binds `127.0.0.1` by default. `--hostname 0.0.0.0` exposes it —
-**there is no authentication**, so only do that on a trusted network or behind
-a proxy that adds it.
+Binds `127.0.0.1` by default. `--hostname 0.0.0.0` exposes it.
+
+Set `GOCODE_SERVER_PASSWORD` to require HTTP basic auth on every route of
+`gocode serve` and `gocode web` (user name `gocode`, or
+`GOCODE_SERVER_USERNAME`). Without it **there is no authentication**, so only
+expose the server on a trusted network or behind a proxy that adds it. The
+password is sent on every request and the server speaks plain HTTP: over an
+untrusted network, put TLS in front. The TUI's own loopback server and the
+`gocode acp --port` server are not covered by the password.
+
+`serve` and `web` stop on SIGINT/SIGTERM: open event streams are ended,
+plugins, MCP and language servers are shut down, and the database is
+checkpointed and closed.
 
 ## Shape
 
@@ -33,7 +43,7 @@ a proxy that adds it.
 | `GET` | `/api/session/{id}/children` | sub-agent sessions |
 | `POST` | `/api/session/{id}/fork` | branch from this point |
 | `POST` | `/api/session/{id}/rename` | retitle |
-| `GET` | `/api/session/{id}/message` | full history |
+| `GET` | `/api/session/{id}/message` | full history; `?since=` for an incremental read (below) |
 | `POST` | `/api/session/{id}/prompt` | **send input** |
 | `POST` | `/api/session/{id}/interrupt` | stop the current turn |
 | `POST` | `/api/session/{id}/compact` | compact now |
@@ -99,6 +109,22 @@ only when there is nothing else to send:
 // only when there is nothing else to send.
 ```
 
+### Incremental history
+
+A long session's history is megabytes, and almost none of it changes between
+two reads. Every message carries `timeUpdated`; pass the largest one you have
+seen as `?since=`:
+
+```http
+GET /api/session/ses_abc/message?since=1765843200123
+```
+
+The response still lists **every** message, in order — so deletions and
+reordering are visible — but a message not updated since then has
+`"unchanged": true` and no `data`. Fill those in from your previous read; if
+one is missing there, read again without `since`. The comparison is inclusive,
+so the newest message you already hold comes back in full.
+
 ## Events
 
 ```http
@@ -137,9 +163,28 @@ sequenceDiagram
   S->>B: unsubscribe
 ```
 
+Text and reasoning deltas are coalesced: the runner publishes accumulated
+text about every 40 ms rather than one event per provider token, and writes
+it to the stored message about twice a second. A history read in the middle
+of a stream can therefore trail the deltas by up to half a second; the
+`*.ended` event carries, and stores, the full text.
+
 Subscriptions are buffered. A client too slow to keep up **loses events** — it
-cannot slow the runner down. Clients that must not miss anything should
-reconcile with `GET /api/session/{id}/message` on reconnect.
+cannot slow the runner down. When that happens the stream says so with a
+synthetic event:
+
+```
+data: {"type":"server.lagged"}
+```
+
+It has no session and no data. Treat everything derived from the stream as
+possibly stale and refetch — the history, pending permissions and questions,
+the queue. Do the same after reconnecting, since events published while
+disconnected are gone.
+
+A quiet stream carries a comment line (`: ping`) every 20 seconds, which SSE
+clients ignore; it keeps intermediaries from closing the connection and lets
+the server notice a client that vanished.
 
 ## Permissions & questions
 

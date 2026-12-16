@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/langazov/gocode-go/internal/config"
 	"github.com/langazov/gocode-go/internal/global"
@@ -32,13 +33,101 @@ type Service struct {
 
 	mu      sync.Mutex
 	clients map[string]*Client // keyed by root + "\x00" + serverID
-	// broken records servers that failed to start, so a doomed spawn is
-	// attempted once per root rather than on every file touch.
-	broken map[string]bool
+	// broken records servers that failed to start or died right after
+	// starting, so a doomed spawn is not repeated on every file touch. An
+	// entry bars the server only until its retry time: see brokenState.
+	broken map[string]*brokenState
+	// now is the clock, replaceable in tests; time.Now when nil.
+	now func() time.Time
 	// spawning deduplicates concurrent spawns of the same server: several
 	// tools touching files at once must not race to start N copies.
 	spawning map[string]*sync.WaitGroup
 	closed   bool
+}
+
+// brokenState is one server's failure record. A failure used to bar the
+// server for the life of the process, which was wrong twice over: the cause
+// is often temporary (a toolchain mid-install, a project that did not build
+// yet, a server that crashed once), and nothing short of restarting gocode
+// brought diagnostics back. Each failure instead bars the server until a
+// retry time that doubles with every consecutive failure, so a server that
+// keeps failing — including one that starts and crashes straight away — is
+// retried ever more rarely rather than never or constantly.
+type brokenState struct {
+	failures int
+	until    time.Time
+}
+
+const (
+	// brokenBaseDelay is the wait after a first failure; it doubles per
+	// consecutive failure up to brokenMaxDelay.
+	brokenBaseDelay = time.Minute
+	brokenMaxDelay  = 15 * time.Minute
+	// stableUptime is how long a server must have run for its death to count
+	// as a one-off rather than as another failed start.
+	stableUptime = time.Minute
+)
+
+func (s *Service) clock() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
+
+// markBrokenLocked records one more consecutive failure for id and returns
+// how long the server is barred for. The caller holds s.mu.
+func (s *Service) markBrokenLocked(id string) time.Duration {
+	state := s.broken[id]
+	if state == nil {
+		state = &brokenState{}
+		s.broken[id] = state
+	}
+	state.failures++
+	delay := brokenMaxDelay
+	// The shift is bounded so a long run of failures cannot overflow it.
+	if state.failures <= 5 {
+		delay = min(brokenBaseDelay<<(state.failures-1), brokenMaxDelay)
+	}
+	state.until = s.clock().Add(delay)
+	return delay
+}
+
+// brokenLocked reports whether id is currently barred from starting.
+func (s *Service) brokenLocked(id string) bool {
+	state := s.broken[id]
+	return state != nil && s.clock().Before(state.until)
+}
+
+// dropDeadLocked removes a client whose server has gone away, so the next
+// file that needs it starts a fresh one instead of talking to a corpse that
+// still shows as connected. The caller holds s.mu.
+//
+// A server that died soon after starting goes through the same bar-and-retry
+// path as one that failed to start: otherwise every file touch would respawn
+// a server that crashes on its first request, as fast as tools can run.
+func (s *Service) dropDeadLocked(id string, client *Client) {
+	delete(s.clients, id)
+	if uptime := client.uptime(); uptime < stableUptime {
+		delay := s.markBrokenLocked(id)
+		global.LogBackground("lsp: %s in %s exited %s after starting; not restarting it for %s",
+			client.ServerID, client.Root, uptime.Round(time.Millisecond), delay)
+		return
+	}
+	// It ran properly before dying, so earlier failures say nothing about
+	// the next start.
+	delete(s.broken, id)
+	global.LogBackground("lsp: %s in %s exited; it restarts on the next file that needs it", client.ServerID, client.Root)
+}
+
+// reapDeadLocked drops every dead client. The read paths call it so a crashed
+// server stops being listed as connected without waiting for a file touch.
+func (s *Service) reapDeadLocked() {
+	for id, client := range s.clients {
+		if !client.Alive() {
+			s.dropDeadLocked(id, client)
+		}
+	}
 }
 
 // New builds the service from config, porting the server assembly in
@@ -48,7 +137,7 @@ func New(directory string, cfg *config.Config) *Service {
 	service := &Service{
 		directory: normalizePath(directory),
 		clients:   map[string]*Client{},
-		broken:    map[string]bool{},
+		broken:    map[string]*brokenState{},
 		spawning:  map[string]*sync.WaitGroup{},
 		enabled:   true,
 	}
@@ -140,7 +229,7 @@ func (s *Service) clientsFor(ctx context.Context, file string) []*Client {
 }
 
 // ensureClient returns the running client for a server/root, spawning it if
-// needed and remembering failures.
+// needed, replacing one that has died, and remembering failures for a while.
 func (s *Service) ensureClient(ctx context.Context, server Server, root string) *Client {
 	id := key(root, server.ID)
 
@@ -151,10 +240,13 @@ func (s *Service) ensureClient(ctx context.Context, server Server, root string) 
 			return nil
 		}
 		if client, ok := s.clients[id]; ok {
-			s.mu.Unlock()
-			return client
+			if client.Alive() {
+				s.mu.Unlock()
+				return client
+			}
+			s.dropDeadLocked(id, client)
 		}
-		if s.broken[id] {
+		if s.brokenLocked(id) {
 			s.mu.Unlock()
 			return nil
 		}
@@ -175,7 +267,13 @@ func (s *Service) ensureClient(ctx context.Context, server Server, root string) 
 		s.mu.Lock()
 		delete(s.spawning, id)
 		if client == nil {
-			s.broken[id] = true
+			// A start abandoned because the caller's context ended — the
+			// user interrupting a turn during a slow initialize — is not a
+			// verdict on the server, and remembering it as one disabled the
+			// language for the rest of the session.
+			if ctx.Err() == nil {
+				s.markBrokenLocked(id)
+			}
 		} else if s.closed {
 			s.mu.Unlock()
 			wait.Done()
@@ -276,6 +374,7 @@ func (s *Service) Diagnostics() map[string][]Diagnostic {
 		return nil
 	}
 	s.mu.Lock()
+	s.reapDeadLocked()
 	clients := make([]*Client, 0, len(s.clients))
 	for _, client := range s.clients {
 		clients = append(clients, client)
@@ -298,6 +397,7 @@ func (s *Service) DiagnosticsFor(file string) []Diagnostic {
 	}
 	file = normalizePath(file)
 	s.mu.Lock()
+	s.reapDeadLocked()
 	clients := make([]*Client, 0, len(s.clients))
 	for _, client := range s.clients {
 		clients = append(clients, client)
@@ -354,6 +454,7 @@ func (s *Service) Status() []Status {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.reapDeadLocked()
 
 	out := make([]Status, 0, len(s.clients))
 	for _, client := range s.clients {
@@ -442,7 +543,8 @@ type Explanation struct {
 	Root string
 	// Running is true when a client is connected for this server and root.
 	Running bool
-	// Broken is true when a start was attempted and failed.
+	// Broken is true when a start failed, or the server died right after
+	// starting, and it is not due to be retried yet.
 	Broken bool
 }
 
@@ -457,13 +559,14 @@ func (s *Service) Diagnose(file string) []Explanation {
 	file = normalizePath(file)
 
 	s.mu.Lock()
+	s.reapDeadLocked()
 	running := make(map[string]bool, len(s.clients))
 	for id := range s.clients {
 		running[id] = true
 	}
 	broken := make(map[string]bool, len(s.broken))
 	for id := range s.broken {
-		broken[id] = true
+		broken[id] = s.brokenLocked(id)
 	}
 	s.mu.Unlock()
 

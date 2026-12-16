@@ -62,11 +62,15 @@ type App struct {
 	streamingReasoning map[string]*strings.Builder // reasoningID -> live thinking
 	// agents is the latest aggregated snapshot: one node per session,
 	// including subagent sessions. See aggregator.go.
-	agents       Snapshot
-	dropped      int
-	busy         bool
-	input        textarea.Model
-	scrollOffset int // lines kept off the bottom when scrolled up
+	agents  Snapshot
+	dropped int
+	// messagesRequested numbers timeline reads as they are issued and
+	// messagesApplied is the number of the one on screen; see messagesMsg.
+	messagesRequested uint64
+	messagesApplied   uint64
+	busy              bool
+	input             textarea.Model
+	scrollOffset      int // lines kept off the bottom when scrolled up
 
 	leaderArmed  bool
 	spinnerFrame int
@@ -600,8 +604,10 @@ func (a *App) applySnapshot(snapshot Snapshot) snapshotEffect {
 	}
 	node := snapshot.Sessions[a.active.ID]
 	if node == nil {
-		// Only subagent sessions reported activity this frame.
-		return snapshotEffect{}
+		// Only subagent sessions reported activity this frame. A gap in the
+		// stream still has to reach the view: the events it swallowed may
+		// have been this session's.
+		return snapshotEffect{timeline: snapshot.Resync, asks: snapshot.Resync, queue: snapshot.Resync}
 	}
 	a.streaming = node.Text
 	// Which parts are live decides which stored ones renderAssistant skips,
@@ -642,6 +648,10 @@ func (a *App) applySnapshot(snapshot Snapshot) snapshotEffect {
 	if snapshot.Dirty[a.active.ID] {
 		a.scrollOffset = 0
 		effect.timeline = true
+	}
+	if snapshot.Resync {
+		// Not a new message, so the scroll position stays where it is.
+		effect.timeline, effect.asks, effect.queue = true, true, true
 	}
 	// A tracked child settling a step makes its cached timeline stale: the
 	// task row quotes the child's last tool, so the parent has to reload it
@@ -689,6 +699,8 @@ type sessionsMsg struct{ sessions []client.Session }
 type messagesMsg struct {
 	sessionID string
 	messages  []client.Message
+	// request orders this read among the others (App.messagesRequested).
+	request uint64
 }
 
 // childMessagesMsg is messagesMsg's counterpart for a tracked child session
@@ -927,12 +939,17 @@ func (a *App) loadPluginsCmd() tea.Cmd {
 
 func (a *App) loadMessages(sessionID string) tea.Cmd {
 	c := a.client
+	// Numbered on the main goroutine, in the order the reads were asked for.
+	// Several are usually in flight at once during a turn, and nothing makes
+	// their responses arrive in that order.
+	a.messagesRequested++
+	request := a.messagesRequested
 	return func() tea.Msg {
 		messages, err := c.Messages(a.ctx, sessionID)
 		if err != nil {
 			return statusMsg{text: "failed to load messages: " + err.Error()}
 		}
-		return messagesMsg{sessionID: sessionID, messages: messages}
+		return messagesMsg{sessionID: sessionID, messages: messages, request: request}
 	}
 }
 
@@ -946,7 +963,7 @@ func taskChildIDs(messages []client.Message) []string {
 		if message.Type != "assistant" {
 			continue
 		}
-		data, err := client.DecodeAssistant(message.Data)
+		data, err := decodeAssistant(message.Data)
 		if err != nil {
 			continue
 		}
@@ -978,7 +995,7 @@ func taskBatchOf(messages []client.Message, childID string) string {
 		if message.Type != "assistant" {
 			continue
 		}
-		data, err := client.DecodeAssistant(message.Data)
+		data, err := decodeAssistant(message.Data)
 		if err != nil {
 			continue
 		}
@@ -1153,7 +1170,7 @@ func (a *App) foregroundTaskAnywhere() bool {
 		if message.Type != "assistant" {
 			continue
 		}
-		data, err := client.DecodeAssistant(message.Data)
+		data, err := decodeAssistant(message.Data)
 		if err != nil {
 			continue
 		}
@@ -1556,6 +1573,16 @@ func (a *App) update(msg tea.Msg) tea.Cmd {
 		return a.startSpinner()
 	case messagesMsg:
 		if a.active != nil && msg.sessionID == a.active.ID {
+			// A read that was asked for before the one already on screen
+			// holds an older timeline; applying it would roll the view back
+			// until the next event prompted another read.
+			// An unnumbered read (zero) carries no ordering and is applied.
+			if msg.request != 0 && msg.request < a.messagesApplied {
+				return nil
+			}
+			if msg.request != 0 {
+				a.messagesApplied = msg.request
+			}
 			a.timeline = msg.messages
 			wasBusy := a.busy
 			a.busy = a.recomputeBusy()
@@ -2574,7 +2601,7 @@ func sessionBusy(timeline []client.Message) bool {
 	case "user":
 		return true
 	case "assistant":
-		data, err := client.DecodeAssistant(last.Data)
+		data, err := decodeAssistant(last.Data)
 		if err != nil {
 			return false
 		}

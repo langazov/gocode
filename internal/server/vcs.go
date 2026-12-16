@@ -27,7 +27,7 @@ func (s *Server) vcsInfo(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, vcs.RepoInfo{})
 		return
 	}
-	info, ok := vcs.Info(s.VCSWorkdir)
+	info, ok := vcs.InfoContext(r.Context(), s.VCSWorkdir)
 	if !ok {
 		writeJSON(w, http.StatusOK, vcs.RepoInfo{})
 		return
@@ -66,7 +66,7 @@ func (s *Server) vcsDiff(w http.ResponseWriter, r *http.Request) {
 		context = value
 	}
 
-	files := vcs.Diff(s.VCSWorkdir, resolved, context)
+	files := vcs.DiffContext(r.Context(), s.VCSWorkdir, resolved, context)
 	if files == nil {
 		files = []vcs.FileDiff{}
 	}

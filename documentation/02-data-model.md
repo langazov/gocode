@@ -194,6 +194,15 @@ This is why streaming is coherent: a `text.delta` event appends to the current
 text part, and a `tool.called` event opens a new tool part. The TUI renders
 parts in order and never has to reconcile interleaved streams.
 
+Deltas are live-only — they are not rows in `event` — and the stored part is
+brought up to date on a slower clock than the events are published (about
+twice a second, and always before the step settles), so a long response does
+not rewrite its message row once per token. `text.ended` / `reasoning.ended`
+store the complete text.
+
+Deleting a session removes its `event` and `event_sequence` rows along with
+the cascade from `session`.
+
 ## Migrations
 
 `schema.go` holds the base schema. Data migrations are separate: they register

@@ -24,7 +24,7 @@ func NewGlobTool(resolver Resolver) *GlobTool {
 func (t *GlobTool) Name() string { return "glob" }
 
 func (t *GlobTool) Description() string {
-	return "Find files by glob pattern within the working directory. Returns relative file paths."
+	return "Find files by glob pattern within the working directory. Returns relative file paths. Files excluded by .gitignore and dependency directories such as node_modules are skipped unless the pattern or path names them."
 }
 
 func (t *GlobTool) InputSchema() map[string]any {
@@ -54,6 +54,11 @@ func (t *GlobTool) Execute(ctx context.Context, input map[string]any) (string, e
 		return "", fmt.Errorf("glob: pattern is required")
 	}
 	limit := intArg(input, "limit", defaultGlobLimit)
+	if limit < 1 {
+		// The value is the model's. A negative one reached matches[:limit]
+		// in globFiles and panicked.
+		limit = defaultGlobLimit
+	}
 	base := t.resolver.Root
 	if sub := stringArg(input, "path"); sub != "" {
 		resolved, err := t.resolver.ResolveCtx(ctx, sub)
@@ -62,8 +67,11 @@ func (t *GlobTool) Execute(ctx context.Context, input map[string]any) (string, e
 		}
 		base = resolved
 	}
-	matches, err := globFiles(base, pattern, limit)
+	matches, err := globFiles(ctx, t.resolver.Root, base, pattern, limit)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", ctxErr
+		}
 		return "", fmt.Errorf("Unable to find files matching %s", pattern)
 	}
 	if len(matches) == 0 {
@@ -72,31 +80,16 @@ func (t *GlobTool) Execute(ctx context.Context, input map[string]any) (string, e
 	return strings.Join(matches, "\n"), nil
 }
 
-func globFiles(base, pattern string, limit int) ([]string, error) {
+// globFiles lists the files under base matching pattern, relative to base.
+// projectRoot is the working directory, where ignore files apply from.
+func globFiles(ctx context.Context, projectRoot, base, pattern string, limit int) ([]string, error) {
 	var matches []string
-	root := filepath.Clean(base)
-	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			if entry != nil && entry.IsDir() {
-				return fs.SkipDir
-			}
-			return nil
-		}
+	pattern = filepath.ToSlash(pattern)
+	err := walkSearchTree(ctx, projectRoot, base, []string{pattern}, func(_, relative string, _ fs.DirEntry) error {
 		if len(matches) >= limit {
 			return fs.SkipAll
 		}
-		if entry.IsDir() {
-			if entry.Name() == ".git" && path != root {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		relative, relErr := filepath.Rel(root, path)
-		if relErr != nil {
-			return nil
-		}
-		relative = filepath.ToSlash(relative)
-		if matched, matchErr := doublestar.Match(filepath.ToSlash(pattern), relative); matchErr == nil && matched {
+		if matched, matchErr := doublestar.Match(pattern, relative); matchErr == nil && matched {
 			matches = append(matches, relative)
 		}
 		return nil

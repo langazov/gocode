@@ -11,21 +11,28 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
 type Client struct {
 	BaseURL string
 	HTTP    *http.Client
+	// timelines remembers the last timeline read per session so Messages can
+	// ask the server only for what changed. Nil (a Client built as a struct
+	// literal) simply disables that.
+	timelines *timelineCache
 }
 
 func New(baseURL string) *Client {
 	return &Client{
-		BaseURL: strings.TrimRight(baseURL, "/"),
-		HTTP:    &http.Client{Timeout: 30 * time.Second},
+		BaseURL:   strings.TrimRight(baseURL, "/"),
+		HTTP:      &http.Client{Timeout: 30 * time.Second},
+		timelines: newTimelineCache(),
 	}
 }
 
@@ -56,7 +63,11 @@ type Message struct {
 	Type        string          `json:"type"`
 	Seq         int             `json:"seq"`
 	TimeCreated int64           `json:"timeCreated"`
+	TimeUpdated int64           `json:"timeUpdated,omitempty"`
 	Data        json.RawMessage `json:"data"`
+	// Unchanged marks a message the server left out of an incremental read
+	// because the caller already has it. Messages never returns one.
+	Unchanged bool `json:"unchanged,omitempty"`
 }
 
 type PermissionRequest struct {
@@ -168,10 +179,121 @@ func (c *Client) Interrupt(ctx context.Context, sessionID string) error {
 	return c.do(ctx, http.MethodPost, "/api/session/"+sessionID+"/interrupt", map[string]any{}, nil)
 }
 
+// Messages returns the session's whole timeline.
+//
+// The interface calls this after every event that changes the timeline —
+// several times per model step — and a long session's timeline is megabytes
+// of tool output, nearly all of it unchanged from the previous call. So after
+// the first read the request carries ?since=, the server answers with data
+// only for the messages updated since then, and the rest are filled in from
+// the previous result. The returned slice is always complete and always new;
+// only the immutable Data of unchanged messages is shared with earlier ones.
 func (c *Client) Messages(ctx context.Context, sessionID string) ([]Message, error) {
+	path := "/api/session/" + sessionID + "/message"
+	if previous, since, ok := c.timelines.get(sessionID); ok {
+		var out []Message
+		if err := c.do(ctx, http.MethodGet, path+"?since="+strconv.FormatInt(since, 10), nil, &out); err != nil {
+			return nil, err
+		}
+		if fillUnchanged(out, previous) {
+			c.timelines.put(sessionID, slices.Clone(out))
+			return out, nil
+		}
+		// The server named a message this side does not hold. Fall through
+		// to a full read.
+	}
 	var out []Message
-	err := c.do(ctx, http.MethodGet, "/api/session/"+sessionID+"/message", nil, &out)
-	return out, err
+	if err := c.do(ctx, http.MethodGet, path, nil, &out); err != nil {
+		return nil, err
+	}
+	for i := range out {
+		if out[i].Unchanged {
+			return nil, fmt.Errorf("messages: server omitted data from a full read of %s", sessionID)
+		}
+	}
+	c.timelines.put(sessionID, slices.Clone(out))
+	return out, nil
+}
+
+// fillUnchanged completes an incremental read from the previous one,
+// reporting false when a message marked unchanged is not there to copy.
+func fillUnchanged(out, previous []Message) bool {
+	var byID map[string]json.RawMessage
+	for i := range out {
+		if !out[i].Unchanged {
+			continue
+		}
+		if byID == nil {
+			byID = make(map[string]json.RawMessage, len(previous))
+			for _, message := range previous {
+				byID[message.ID] = message.Data
+			}
+		}
+		data, ok := byID[out[i].ID]
+		if !ok {
+			return false
+		}
+		out[i].Data, out[i].Unchanged = data, false
+	}
+	return true
+}
+
+// timelineCacheSize is how many sessions' timelines are remembered. The
+// interface reads the active session and the children of its running tasks;
+// anything older is cheap to read in full again.
+const timelineCacheSize = 12
+
+type timelineCache struct {
+	mu      sync.Mutex
+	entries map[string][]Message
+	order   []string // least recently used first
+}
+
+func newTimelineCache() *timelineCache {
+	return &timelineCache{entries: map[string][]Message{}}
+}
+
+// get returns the cached timeline and the cutoff to ask the server for.
+func (t *timelineCache) get(sessionID string) ([]Message, int64, bool) {
+	if t == nil {
+		return nil, 0, false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	messages, ok := t.entries[sessionID]
+	if !ok {
+		return nil, 0, false
+	}
+	var since int64
+	for i := range messages {
+		if messages[i].TimeUpdated > since {
+			since = messages[i].TimeUpdated
+		}
+	}
+	// A server that does not report timeUpdated cannot serve increments.
+	return messages, since, since > 0
+}
+
+func (t *timelineCache) put(sessionID string, messages []Message) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if _, ok := t.entries[sessionID]; ok {
+		for i, id := range t.order {
+			if id == sessionID {
+				t.order = append(t.order[:i], t.order[i+1:]...)
+				break
+			}
+		}
+	}
+	t.entries[sessionID] = messages
+	t.order = append(t.order, sessionID)
+	for len(t.order) > timelineCacheSize {
+		delete(t.entries, t.order[0])
+		t.order = t.order[1:]
+	}
 }
 
 func (c *Client) Permissions(ctx context.Context, sessionID string) ([]PermissionRequest, error) {
@@ -261,12 +383,75 @@ type Event struct {
 	Session string         `json:"sessionID,omitempty"`
 }
 
+// EventLagged is the type of a synthetic event meaning the stream lost events:
+// whatever was derived from it may be behind the server, and durable state
+// should be refetched. The server sends it after its subscription overflowed;
+// Events also emits it itself after reconnecting, since everything published
+// while the connection was down is gone.
+const EventLagged = "server.lagged"
+
+// Reconnect pacing for the event stream. The server is normally in-process
+// and a reconnect succeeds at once; the backoff is for a remote server that
+// is restarting.
+const (
+	eventReconnectMin = 250 * time.Millisecond
+	eventReconnectMax = 10 * time.Second
+)
+
 // Events streams the server's event SSE feed until the context is canceled.
+//
+// The first connection is made before returning, so a server that is not
+// there is an error. After that the stream is kept alive: when the connection
+// ends for any reason other than the context, Events reconnects and emits an
+// EventLagged so the consumer resynchronizes. It used to close the channel
+// instead, and since nothing reopened it, one broken read — an event larger
+// than the line buffer was enough — left the interface without live updates
+// until it was restarted.
 func (c *Client) Events(ctx context.Context, sessionID string) (<-chan Event, error) {
 	url := c.BaseURL + "/api/event"
 	if sessionID != "" {
 		url += "?sessionID=" + sessionID
 	}
+	body, err := c.openEvents(ctx, url)
+	if err != nil {
+		return nil, err
+	}
+	out := make(chan Event, 128)
+	go func() {
+		defer close(out)
+		backoff := eventReconnectMin
+		for {
+			connected := time.Now()
+			readEvents(ctx, body, out)
+			body.Close()
+			if time.Since(connected) > time.Minute {
+				backoff = eventReconnectMin
+			}
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(backoff):
+				}
+				if backoff *= 2; backoff > eventReconnectMax {
+					backoff = eventReconnectMax
+				}
+				if body, err = c.openEvents(ctx, url); err == nil {
+					break
+				}
+			}
+			select {
+			case out <- Event{Type: EventLagged}:
+			case <-ctx.Done():
+				body.Close()
+				return
+			}
+		}
+	}()
+	return out, nil
+}
+
+func (c *Client) openEvents(ctx context.Context, url string) (io.ReadCloser, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
@@ -281,19 +466,24 @@ func (c *Client) Events(ctx context.Context, sessionID string) (<-chan Event, er
 		res.Body.Close()
 		return nil, fmt.Errorf("event stream: %d", res.StatusCode)
 	}
-	out := make(chan Event, 128)
-	go func() {
-		defer res.Body.Close()
-		defer close(out)
-		scanner := bufio.NewScanner(res.Body)
-		scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-		for scanner.Scan() {
-			line := strings.TrimSpace(scanner.Text())
-			if !strings.HasPrefix(line, "data: ") {
-				continue
-			}
+	return res.Body, nil
+}
+
+// readEvents forwards the stream's events until it ends or ctx is done.
+//
+// Lines are read with ReadBytes rather than a bufio.Scanner because an event
+// has no useful size bound: a prompt.admitted event carries its attachments
+// inline as data URIs, so one pasted image is megabytes on a single line. A
+// Scanner stops for good at its token limit; this reads the line however long
+// it is, bounded in practice by the server's request body limit.
+func readEvents(ctx context.Context, body io.Reader, out chan<- Event) {
+	reader := bufio.NewReaderSize(body, 64*1024)
+	prefix := []byte("data: ")
+	for {
+		line, err := reader.ReadBytes('\n')
+		if trimmed := bytes.TrimSpace(line); bytes.HasPrefix(trimmed, prefix) {
 			var event Event
-			if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &event) == nil {
+			if json.Unmarshal(trimmed[len(prefix):], &event) == nil {
 				select {
 				case out <- event:
 				case <-ctx.Done():
@@ -301,8 +491,10 @@ func (c *Client) Events(ctx context.Context, sessionID string) (<-chan Event, er
 				}
 			}
 		}
-	}()
-	return out, nil
+		if err != nil {
+			return
+		}
+	}
 }
 
 // AssistantData mirrors the projected assistant message payload.

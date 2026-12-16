@@ -85,3 +85,25 @@ func TestStreamContentNullAndString(t *testing.T) {
 		t.Errorf("text = %q, reasoning = %q", text, reasoning)
 	}
 }
+
+// A relay that fails after the response has started reports it as a data
+// frame. It used to be skipped, and the stream then ended looking like a
+// completion that said nothing.
+func TestStreamErrorFrameIsAnError(t *testing.T) {
+	for _, tc := range []struct {
+		body   string
+		status int
+	}{
+		{`data: {"error":{"message":"Provider returned error","code":502}}` + "\n\n", 502},
+		{`data: {"error":{"message":"upstream overloaded","code":"503"}}` + "\n\n", 503},
+		{`data: {"error":{"message":"bad things","code":"server_error"}}` + "\n\n", 0},
+	} {
+		err := readStream(strings.NewReader(tc.body), func(llm.StreamEvent) {})
+		if err == nil {
+			t.Fatalf("%s: error frame was swallowed", tc.body)
+		}
+		if got := llm.StatusOf(err); got != tc.status {
+			t.Fatalf("%s: status %d, want %d", tc.body, got, tc.status)
+		}
+	}
+}

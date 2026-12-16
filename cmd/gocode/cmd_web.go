@@ -34,7 +34,11 @@ func runWebCommand(a *clix.Args) error {
 		return err
 	}
 	srv := stack.newServer()
-	go server.ServeOn(listener, srv.Mux())
+	ctx, stop := signalContext()
+	defer stop()
+	defer stack.Shutdown()
+	served := make(chan error, 1)
+	go func() { served <- server.ServeUntil(ctx, listener, serverHandler(srv.Mux())) }()
 
 	host, port, _ := net.SplitHostPort(listener.Addr().String())
 	if host == "0.0.0.0" {
@@ -53,7 +57,7 @@ func runWebCommand(a *clix.Args) error {
 		openBrowser(url)
 	}
 
-	select {}
+	return <-served
 }
 
 func networkIPs() []string {

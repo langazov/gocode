@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -290,5 +291,67 @@ func TestSessionQueueEndpoint(t *testing.T) {
 	}
 	if queued[0].ID != "msg_first" {
 		t.Fatalf("the queued entry carries the message ID it will be promoted under, got %q", queued[0].ID)
+	}
+}
+
+// ?since= lists every message but carries data only for the ones updated at
+// or after the cutoff, which is what lets an interface refresh a long
+// timeline without rereading all of it.
+func TestMessagesSinceOmitsUnchangedData(t *testing.T) {
+	server, database, _ := newTestServer(t)
+	rec := doJSON(t, server, "POST", "/api/session", map[string]string{"directory": t.TempDir()})
+	var created session.Info
+	if err := json.NewDecoder(rec.Body).Decode(&created); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	for seq, updated := range []int64{1000, 2000, 3000} {
+		if _, err := database.Exec(ctx, `
+			INSERT INTO session_message (id, session_id, type, seq, data, time_created, time_updated)
+			VALUES (?, ?, 'user', ?, ?, ?, ?)`,
+			fmt.Sprintf("msg_%d", seq), created.ID, seq, fmt.Sprintf(`{"text":"m%d"}`, seq), updated, updated); err != nil {
+			t.Fatal(err)
+		}
+	}
+	type wire struct {
+		ID          string          `json:"id"`
+		TimeUpdated int64           `json:"timeUpdated"`
+		Data        json.RawMessage `json:"data"`
+		Unchanged   bool            `json:"unchanged"`
+	}
+	read := func(query string) []wire {
+		t.Helper()
+		rec := doJSON(t, server, "GET", "/api/session/"+created.ID+"/message"+query, nil)
+		if rec.Code != 200 {
+			t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+		}
+		var out []wire
+		if err := json.NewDecoder(rec.Body).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	full := read("")
+	if len(full) != 3 {
+		t.Fatalf("full read returned %d messages", len(full))
+	}
+	for _, message := range full {
+		if message.Unchanged || len(message.Data) == 0 || message.TimeUpdated == 0 {
+			t.Fatalf("full read must carry data and timeUpdated for every message: %+v", message)
+		}
+	}
+
+	partial := read("?since=2000")
+	if len(partial) != 3 {
+		t.Fatalf("incremental read must still list every message, got %d", len(partial))
+	}
+	if !partial[0].Unchanged || len(partial[0].Data) != 0 {
+		t.Fatalf("message older than the cutoff was resent: %+v", partial[0])
+	}
+	for _, message := range partial[1:] {
+		if message.Unchanged || len(message.Data) == 0 {
+			t.Fatalf("message at or after the cutoff lost its data: %+v", message)
+		}
 	}
 }

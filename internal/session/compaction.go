@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/langazov/gocode-go/internal/event"
 	"github.com/langazov/gocode-go/internal/id"
@@ -115,6 +117,42 @@ type Compactor struct {
 	Bus      *event.Bus
 	Provider llm.StreamClient
 	Settings CompactionSettings
+
+	// failed records when a session's summary last failed, for coolingDown.
+	failedMu sync.Mutex
+	failed   map[string]time.Time
+}
+
+// compactionRetryDelay is how long proactive compaction leaves a session
+// alone after its summary failed.
+const compactionRetryDelay = 2 * time.Minute
+
+// coolingDown reports whether sessionID's last summary failed recently.
+func (c *Compactor) coolingDown(sessionID string) bool {
+	c.failedMu.Lock()
+	defer c.failedMu.Unlock()
+	at, ok := c.failed[sessionID]
+	if !ok {
+		return false
+	}
+	if time.Since(at) < compactionRetryDelay {
+		return true
+	}
+	delete(c.failed, sessionID)
+	return false
+}
+
+func (c *Compactor) noteOutcome(sessionID string, failed bool) {
+	c.failedMu.Lock()
+	defer c.failedMu.Unlock()
+	if !failed {
+		delete(c.failed, sessionID)
+		return
+	}
+	if c.failed == nil {
+		c.failed = map[string]time.Time{}
+	}
+	c.failed[sessionID] = time.Now()
 }
 
 // NeedsCompaction reports whether the projected history is close enough to the
@@ -136,9 +174,22 @@ func (c *Compactor) Compact(ctx context.Context, sessionID string, history []Sto
 	if !ok {
 		return false, nil
 	}
-	previousSummary, _ := latestCompaction(history)
-	if head == "" && previousSummary == "" {
+	previousSummary, previousRecent := latestCompaction(history)
+	// Nothing has aged out of the recent window since the last compaction,
+	// so there is nothing new to fold in. Proceeding anyway — as this did
+	// whenever a prior summary existed — spends a model call to re-summarize
+	// the summary, and on a small context window, where summary plus recent
+	// tail plus tool schemas already sit over the threshold, it did so on
+	// every single step.
+	if head == "" {
 		return false, nil
+	}
+	// The previous compaction kept its newest messages verbatim in `recent`
+	// instead of summarizing them. Those messages sit before that compaction
+	// in the stored history, so they are not in `history` here; unless their
+	// text is carried into this summary they silently leave the context.
+	if previousRecent != "" {
+		head = previousRecent + "\n\n" + head
 	}
 	prompt := buildCompactionPrompt(previousSummary, head)
 	// Only the summary stream observes cancellation, so an interrupt stops a
@@ -178,8 +229,14 @@ func (c *Compactor) Compact(ctx context.Context, sessionID string, history []Sto
 	}
 	text := strings.TrimSpace(summary.String())
 	if failed || text == "" {
+		// An interrupt is the user stopping the turn, not the provider
+		// failing to summarize; it earns no cooldown.
+		if ctx.Err() == nil {
+			c.noteOutcome(sessionID, true)
+		}
 		return false, nil
 	}
+	c.noteOutcome(sessionID, false)
 
 	if _, err := c.Bus.Publish(publishCtx, CompactionEnded, map[string]any{
 		"sessionID": sessionID,

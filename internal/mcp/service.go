@@ -133,6 +133,16 @@ type Service struct {
 	reconnectMinBackoff time.Duration
 	reconnectMaxBackoff time.Duration
 
+	// reconnectDelay is each server's next retry delay, kept across
+	// reconnect loops, and reconnectStableAfter is how long a connection
+	// must stay up before that delay returns to the minimum. Starting every
+	// loop from the minimum meant a successful connect reset the backoff —
+	// so a server that initializes and then crashes was respawned every
+	// five seconds for as long as the process ran, the backoff never
+	// getting past its first step.
+	reconnectDelay       map[string]time.Duration
+	reconnectStableAfter time.Duration
+
 	// usageProbed records the disabled servers this process has already
 	// started a measure-once probe for (see probeUsageOnce): a server with
 	// no stored measurement is probed at most once per run, however many
@@ -152,15 +162,17 @@ func NewService(directory string) *Service {
 	client.AddRoots(&sdkmcp.Root{URI: "file://" + directory})
 	watchCtx, watchCancel := context.WithCancel(context.Background())
 	return &Service{
-		conns:               map[string]*connection{},
-		usageProbed:         map[string]bool{},
-		usageProbeEnabled:   true,
-		directory:           directory,
-		client:              client,
-		watchCtx:            watchCtx,
-		watchCancel:         watchCancel,
-		reconnectMinBackoff: 5 * time.Second,
-		reconnectMaxBackoff: 60 * time.Second,
+		conns:                map[string]*connection{},
+		usageProbed:          map[string]bool{},
+		usageProbeEnabled:    true,
+		directory:            directory,
+		client:               client,
+		watchCtx:             watchCtx,
+		watchCancel:          watchCancel,
+		reconnectMinBackoff:  5 * time.Second,
+		reconnectMaxBackoff:  60 * time.Second,
+		reconnectDelay:       map[string]time.Duration{},
+		reconnectStableAfter: 60 * time.Second,
 	}
 }
 
@@ -237,6 +249,9 @@ func (s *Service) Disconnect(name string) {
 	if ok {
 		delete(s.conns, name)
 	}
+	// The user took the server in hand; whatever it did before, the next
+	// connect starts with a clean retry record.
+	delete(s.reconnectDelay, name)
 	s.mu.Unlock()
 	if ok && conn.session != nil {
 		s.unregisterConnTools(conn)
@@ -255,6 +270,7 @@ func (s *Service) Disable(name string) {
 	if ok {
 		delete(s.conns, name)
 	}
+	delete(s.reconnectDelay, name)
 	s.mu.Unlock()
 	if !ok {
 		return
@@ -520,7 +536,9 @@ func (s *Service) setUsageProbeEnabled(enabled bool) {
 // connect (initial, manual, or a retry) spawns exactly one of these for its
 // session.
 func (s *Service) watchAndReconnect(name string, cfg ServerConfig, session *sdkmcp.ClientSession) {
+	connectedAt := time.Now()
 	session.Wait()
+	uptime := time.Since(connectedAt)
 
 	select {
 	case <-s.watchCtx.Done():
@@ -542,6 +560,12 @@ func (s *Service) watchAndReconnect(name string, cfg ServerConfig, session *sdkm
 	conn.tools = nil
 	conn.instructions = ""
 	conn.status = Status{Status: "failed", Error: "connection closed"}
+	// Only a connection that held earns back the minimum delay. One that
+	// dropped soon after connecting keeps the delay it had reached, so a
+	// crash loop backs off exactly like a server that never connects.
+	if uptime >= s.reconnectStableAfter {
+		delete(s.reconnectDelay, name)
+	}
 	s.mu.Unlock()
 	// The dropped session's tools must stop being advertised the moment the
 	// session dies, not only when a retry eventually reconnects — between
@@ -558,14 +582,11 @@ func (s *Service) watchAndReconnect(name string, cfg ServerConfig, session *sdkm
 // over by someone else's Connect/Disconnect in the meantime, or the
 // service is closed.
 func (s *Service) reconnectLoop(name string, cfg ServerConfig) {
-	s.mu.RLock()
-	backoff, maxBackoff := s.reconnectMinBackoff, s.reconnectMaxBackoff
-	s.mu.RUnlock()
 	for {
 		select {
 		case <-s.watchCtx.Done():
 			return
-		case <-time.After(backoff):
+		case <-time.After(s.nextReconnectDelay(name)):
 		}
 
 		s.mu.RLock()
@@ -579,12 +600,26 @@ func (s *Service) reconnectLoop(name string, cfg ServerConfig) {
 		if status := s.connect(s.watchCtx, name, cfg, modePassive, nil); status.Status == "connected" {
 			return
 		}
-
-		backoff *= 2
-		if backoff > maxBackoff {
-			backoff = maxBackoff
-		}
 	}
+}
+
+// nextReconnectDelay returns how long to wait before the next retry of name
+// and doubles the stored delay for the one after, up to the cap. The delay
+// is advanced before the attempt rather than after a failure because an
+// attempt that connects is not yet a success: only watchAndReconnect, seeing
+// the connection hold, resets it.
+func (s *Service) nextReconnectDelay(name string) time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delay := s.reconnectDelay[name]
+	if delay < s.reconnectMinBackoff {
+		delay = s.reconnectMinBackoff
+	}
+	if delay > s.reconnectMaxBackoff {
+		delay = s.reconnectMaxBackoff
+	}
+	s.reconnectDelay[name] = min(delay*2, s.reconnectMaxBackoff)
+	return delay
 }
 
 // registerConnTools registers one connected server's tools into the
@@ -657,6 +692,12 @@ func (s *Service) connectLocal(ctx context.Context, name string, cfg ServerConfi
 	cmd.Env = env
 	if logFile, err := mcpLogFile(name); err == nil {
 		cmd.Stderr = logFile
+		// The child holds its own copy of the descriptor from the moment it
+		// starts, which is inside Connect; this one is then dead weight.
+		// Left open, it stayed open for as long as the connection lived and
+		// was only released when the garbage collector got round to
+		// finalizing it — one stray handle per local server, per reconnect.
+		defer logFile.Close()
 	}
 	transport := &sdkmcp.CommandTransport{Command: cmd}
 	return s.client.Connect(ctx, transport, nil)

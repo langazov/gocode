@@ -130,7 +130,12 @@ func Trigger[I any, O any](ctx context.Context, h *Host, def Definition[I, O], i
 		if err == nil {
 			continue
 		}
-		h.report(e.plugin, def.name, err)
+		// A hook skipped by a process plugin's circuit breaker still counts
+		// as a failure for callers that check, but is not reported again:
+		// the timeout that opened the breaker already was, once.
+		if !errors.Is(err, ErrSuspended) {
+			h.report(e.plugin, def.name, err)
+		}
 		failures = append(failures, fmt.Errorf("plugin %s: hook %s: %w", e.plugin, def.name, err))
 	}
 	return errors.Join(failures...)

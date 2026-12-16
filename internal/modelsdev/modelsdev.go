@@ -21,6 +21,10 @@ import (
 const (
 	defaultSource = "https://models.opencode.ai"
 	ttl           = 5 * time.Minute
+	// maxCatalogBytes bounds the fetched body. The real catalog is a few
+	// megabytes; a source that keeps sending is not one, and the whole body
+	// is held in memory before it can be judged.
+	maxCatalogBytes = 64 << 20
 )
 
 var ErrDisabled = errors.New("modelsdev: fetch disabled")
@@ -128,11 +132,12 @@ func (s *Service) populate(ctx context.Context) (Catalog, error) {
 	if catalog, ok := s.loadFromDisk(); ok {
 		return catalog, nil
 	}
-	text, err := s.fetchAndWrite(ctx)
+	catalog, err := s.fetchAndWrite(ctx)
 	if err != nil {
-		// Offline or unreachable source: fall back to the embedded snapshot so
-		// the app still boots with a usable model list, matching the
-		// resilience of the TypeScript background refresh.
+		// Offline or unreachable source, or one that answered with something
+		// that is not a catalog: fall back to the embedded snapshot so the
+		// app still boots with a usable model list, matching the resilience
+		// of the TypeScript background refresh.
 		//
 		// Not stderr: Get() is reached from HTTP handlers, so this can fire
 		// while the TUI owns the terminal, where a stray write is painted on
@@ -140,7 +145,7 @@ func (s *Service) populate(ctx context.Context) (Catalog, error) {
 		global.LogBackground("modelsdev: fetch failed, using embedded snapshot: %v", err)
 		return snapshotOrEmpty(), nil
 	}
-	return decode(text)
+	return catalog, nil
 }
 
 // snapshotOrEmpty degrades to an empty catalog if even the embedded snapshot
@@ -171,23 +176,40 @@ func (s *Service) loadFromDisk() (Catalog, bool) {
 	return catalog, true
 }
 
-func (s *Service) fetchAndWrite(ctx context.Context) (string, error) {
+// fetchAndWrite fetches the catalog and replaces the disk cache with it. The
+// body is decoded before anything is written: a 200 is not proof of a
+// catalog. A captive portal's sign-in page, a proxy's error page or a
+// truncated download all arrive with a success status, and writing one of
+// those over the cache destroyed a good catalog — the next start found the
+// file undecodable, deleted it, fetched the same page again and failed with
+// a decode error instead of a model list.
+func (s *Service) fetchAndWrite(ctx context.Context) (Catalog, error) {
 	text, err := s.fetch(ctx)
 	if err != nil {
-		return "", err
+		return nil, err
+	}
+	catalog, err := decode(text)
+	if err != nil {
+		return nil, fmt.Errorf("modelsdev: %s/api.json is not a catalog: %w", s.Source, err)
+	}
+	if len(catalog) == 0 {
+		// `{}` and `null` decode cleanly into a catalog of nothing. Keeping
+		// whatever is cached beats replacing it with no providers at all.
+		return nil, fmt.Errorf("modelsdev: %s/api.json is an empty catalog", s.Source)
 	}
 	temp := fmt.Sprintf("%s.%d.%d.tmp", s.Filepath, os.Getpid(), time.Now().UnixNano())
 	if err := os.MkdirAll(filepath.Dir(s.Filepath), 0o755); err != nil {
-		return "", err
+		return nil, err
 	}
 	if err := os.WriteFile(temp, []byte(text), 0o644); err != nil {
-		return "", err
+		os.Remove(temp)
+		return nil, err
 	}
 	if err := os.Rename(temp, s.Filepath); err != nil {
 		os.Remove(temp)
-		return "", err
+		return nil, err
 	}
-	return text, nil
+	return catalog, nil
 }
 
 func (s *Service) fetch(ctx context.Context) (string, error) {
@@ -204,9 +226,12 @@ func (s *Service) fetch(ctx context.Context) (string, error) {
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		return "", fmt.Errorf("modelsdev: fetch %s/api.json: status %d", s.Source, res.StatusCode)
 	}
-	body, err := io.ReadAll(res.Body)
+	body, err := io.ReadAll(io.LimitReader(res.Body, maxCatalogBytes+1))
 	if err != nil {
 		return "", err
+	}
+	if len(body) > maxCatalogBytes {
+		return "", fmt.Errorf("modelsdev: fetch %s/api.json: body exceeds %d bytes", s.Source, maxCatalogBytes)
 	}
 	return string(body), nil
 }

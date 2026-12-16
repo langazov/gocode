@@ -406,7 +406,7 @@ func batchOrdinal(messages []client.Message, batch string) int {
 		if message.Type != "assistant" {
 			continue
 		}
-		data, err := client.DecodeAssistant(message.Data)
+		data, err := decodeAssistant(message.Data)
 		if err != nil {
 			continue
 		}
@@ -461,7 +461,7 @@ func (a *App) copyTranscript() tea.Cmd {
 				builder.WriteString("you: " + data.Text + "\n\n")
 			}
 		case "assistant":
-			if data, err := client.DecodeAssistant(message.Data); err == nil {
+			if data, err := decodeAssistant(message.Data); err == nil {
 				for _, part := range data.Content {
 					switch part.Type {
 					case "text":

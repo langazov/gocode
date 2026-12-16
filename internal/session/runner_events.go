@@ -70,8 +70,19 @@ var (
 		Durable: &event.DurableDef{Aggregate: "sessionID", Version: 1},
 	}
 	// TextDelta is live-only; TextEnded is the replayable full-value boundary.
+	// It has no projector: the stored message is brought up to date by
+	// textCheckpoint, on a slower clock. See runner_deltas.go.
 	TextDelta = event.Definition{
 		Type: "session.next.text.delta",
+	}
+	// textCheckpoint and reasoningCheckpoint are never published. They exist
+	// to key the projector that appends streamed text to the stored message
+	// (event.Bus.Apply).
+	textCheckpoint = event.Definition{
+		Type: "session.next.text.checkpoint",
+	}
+	reasoningCheckpoint = event.Definition{
+		Type: "session.next.reasoning.checkpoint",
 	}
 	TextEnded = event.Definition{
 		Type:    "session.next.text.ended",
@@ -118,10 +129,10 @@ func RegisterRunnerProjectors(bus *event.Bus) {
 	bus.Project(ToolSuccess, projectToolSettled)
 	bus.Project(ToolFailed, projectToolSettled)
 	bus.Project(TextStarted, projectContentStarted)
-	bus.Project(TextDelta, projectContentDelta)
+	bus.Project(textCheckpoint, projectContentDelta)
 	bus.Project(TextEnded, projectContentEnded)
 	bus.Project(ReasoningStarted, projectContentStarted)
-	bus.Project(ReasoningDelta, projectContentDelta)
+	bus.Project(reasoningCheckpoint, projectContentDelta)
 	bus.Project(ReasoningEnded, projectContentEnded)
 	bus.Project(CompactionEnded, projectCompactionEnded)
 	bus.Project(AgentSwitched, projectAgentSwitched)
@@ -374,7 +385,7 @@ func contentSlice(message map[string]any) []any {
 // shared by the text and reasoning projections.
 func contentMeta(eventType string) (partType, idField string) {
 	switch eventType {
-	case TextStarted.Type, TextDelta.Type, TextEnded.Type:
+	case TextStarted.Type, TextDelta.Type, textCheckpoint.Type, TextEnded.Type:
 		return "text", "textID"
 	default:
 		return "reasoning", "reasoningID"

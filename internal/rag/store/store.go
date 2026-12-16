@@ -55,6 +55,8 @@ import (
 	"time"
 
 	chromem "github.com/philippgille/chromem-go"
+
+	"github.com/langazov/gocode-go/internal/flock"
 )
 
 // Record is one stored chunk: its text, its embedding, and enough metadata to
@@ -194,38 +196,110 @@ func (s *Store) ensureMigrated(projectID string) error {
 	return nil
 }
 
+// loadManifest replaces the in-memory manifest with what is on disk. A
+// missing file is an empty manifest, not an error.
 func (s *Store) loadManifest() error {
-	data, err := os.ReadFile(s.manifestPath)
+	manifest, err := readManifest(s.manifestPath)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return fmt.Errorf("store: read manifest: %w", err)
+		return err
 	}
-	if err := json.Unmarshal(data, &s.manifest); err != nil {
-		return fmt.Errorf("store: decode manifest: %w", err)
-	}
+	s.manifest = manifest
 	return nil
 }
 
-// saveManifest must be called with s.mu held.
-func (s *Store) saveManifest() error {
-	data, err := json.Marshal(s.manifest)
+func readManifest(path string) (map[string]manifestEntry, error) {
+	manifest := map[string]manifestEntry{}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return manifest, nil
+		}
+		return nil, fmt.Errorf("store: read manifest: %w", err)
+	}
+	if err := json.Unmarshal(data, &manifest); err != nil {
+		return nil, fmt.Errorf("store: decode manifest: %w", err)
+	}
+	if manifest == nil {
+		// A file holding the literal `null` decodes to a nil map.
+		manifest = map[string]manifestEntry{}
+	}
+	return manifest, nil
+}
+
+// manifestLockName is the lock file guarding manifest.json. It lives inside
+// the store directory so that everything sharing a database also shares the
+// lock, wherever that database is.
+const manifestLockName = "manifest.lock"
+
+// updateManifest applies mutate to the manifest as it is on disk right now
+// and writes the result back, all under an exclusive file lock. It must be
+// called with s.mu held.
+//
+// manifest.json covers every project in the database, and the default
+// database is shared by every rag-plugin process on the machine — one per
+// open project. Each used to load the file once at Open and from then on
+// write its own in-memory copy back whole, so whichever process wrote last
+// erased every row another process had added since it started. The erased
+// project's chunks were still in its collection but nothing listed them: its
+// next index re-embedded everything, and Projects reported it as an orphan
+// that Vacuum would delete. Re-reading inside the lock makes each write a
+// change to the current file rather than a replacement of it.
+//
+// The lock is advisory and, on Windows, not a lock at all (internal/flock
+// has no implementation there). Windows still gets the re-read, which
+// narrows the window for a lost update from the lifetime of a process to
+// the few milliseconds between this read and this rename.
+func (s *Store) updateManifest(mutate func(manifest map[string]manifestEntry)) error {
+	if err := os.MkdirAll(s.dir, 0o755); err != nil {
+		return fmt.Errorf("store: create dir: %w", err)
+	}
+	lock, err := flock.Lock(filepath.Join(s.dir, manifestLockName))
+	if err != nil {
+		return fmt.Errorf("store: lock manifest: %w", err)
+	}
+	defer lock.Close()
+
+	manifest, err := readManifest(s.manifestPath)
+	if err != nil {
+		return err
+	}
+	mutate(manifest)
+	if err := writeManifest(s.manifestPath, manifest); err != nil {
+		return err
+	}
+	s.manifest = manifest
+	return nil
+}
+
+// writeManifest writes to a temp file and renames, so a crash mid-write
+// never leaves a truncated manifest.json for the next Open to fail on. The
+// temp name is unique per call: without a working lock (Windows) two
+// processes may be here at once, and a shared name would have them writing
+// into each other's file.
+func writeManifest(path string, manifest map[string]manifestEntry) error {
+	data, err := json.Marshal(manifest)
 	if err != nil {
 		return fmt.Errorf("store: encode manifest: %w", err)
 	}
-	if dir := filepath.Dir(s.manifestPath); dir != "." {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return fmt.Errorf("store: create dir: %w", err)
-		}
-	}
-	// Write to a temp file and rename, so a crash mid-write never leaves a
-	// truncated manifest.json for the next Open to fail on.
-	tmp := s.manifestPath + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	tmp, err := os.CreateTemp(filepath.Dir(path), "manifest-*.tmp")
+	if err != nil {
 		return fmt.Errorf("store: write manifest: %w", err)
 	}
-	if err := os.Rename(tmp, s.manifestPath); err != nil {
+	_, err = tmp.Write(data)
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		// CreateTemp makes the file 0600; the manifest has always been
+		// readable like any other file in the store.
+		err = os.Chmod(tmp.Name(), 0o644)
+	}
+	if err != nil {
+		os.Remove(tmp.Name())
+		return fmt.Errorf("store: write manifest: %w", err)
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		os.Remove(tmp.Name())
 		return fmt.Errorf("store: rename manifest: %w", err)
 	}
 	return nil
@@ -397,14 +471,15 @@ func (s *Store) Put(ctx context.Context, records []Record) error {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, r := range records {
-		s.manifest[manifestKey(r.ProjectID, r.ID)] = manifestEntry{
-			ProjectID:   r.ProjectID,
-			Path:        r.Path,
-			ContentHash: r.ContentHash,
+	return s.updateManifest(func(manifest map[string]manifestEntry) {
+		for _, r := range records {
+			manifest[manifestKey(r.ProjectID, r.ID)] = manifestEntry{
+				ProjectID:   r.ProjectID,
+				Path:        r.Path,
+				ContentHash: r.ContentHash,
+			}
 		}
-	}
-	return s.saveManifest()
+	})
 }
 
 // DeleteIDs removes specific chunks by ID, e.g. ones whose window boundaries
@@ -423,10 +498,11 @@ func (s *Store) DeleteIDs(ctx context.Context, projectID string, ids []string) e
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, id := range ids {
-		delete(s.manifest, manifestKey(projectID, id))
-	}
-	return s.saveManifest()
+	return s.updateManifest(func(manifest map[string]manifestEntry) {
+		for _, id := range ids {
+			delete(manifest, manifestKey(projectID, id))
+		}
+	})
 }
 
 // DeleteUnderPath removes every chunk indexed at scope or nested under it,
@@ -717,6 +793,14 @@ type ProjectStat struct {
 // not on every Open regardless of whether anyone asked.
 func (s *Store) Projects(ctx context.Context) ([]ProjectStat, error) {
 	s.mu.Lock()
+	// Another process sharing this database may have indexed a project
+	// since this one loaded the manifest. Judged against the stale copy that
+	// project has a collection and no rows — an orphan — and Vacuum, which
+	// acts on this report, would delete a healthy index.
+	if err := s.loadManifest(); err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
 	chunks := map[string]int{}
 	paths := map[string]map[string]bool{}
 	for key, entry := range s.manifest {
@@ -798,13 +882,15 @@ func (s *Store) DeleteProject(ctx context.Context, projectID string) (int, error
 	delete(s.collections, projectID)
 	prefix := projectID + "\x00"
 	removed := 0
-	for key := range s.manifest {
-		if strings.HasPrefix(key, prefix) {
-			delete(s.manifest, key)
-			removed++
+	err := s.updateManifest(func(manifest map[string]manifestEntry) {
+		for key := range manifest {
+			if strings.HasPrefix(key, prefix) {
+				delete(manifest, key)
+				removed++
+			}
 		}
-	}
-	if err := s.saveManifest(); err != nil {
+	})
+	if err != nil {
 		return 0, err
 	}
 	return removed, nil
@@ -813,20 +899,29 @@ func (s *Store) DeleteProject(ctx context.Context, projectID string) (int, error
 // Reset empties the store: every project, every chunk, for every directory
 // sharing this database.
 //
-// This removes dir wholesale (every project's collection, migrated or not,
-// plus manifest.json) and recreates it, rather than only clearing
-// projectsRoot — a store mid-migration, or one still on the pre-per-project
+// This empties dir wholesale (every project's collection, migrated or not,
+// plus manifest.json), rather than only clearing projectsRoot — a store mid-migration, or one still on the pre-per-project
 // layout, must come out just as empty as one that already finished. Clearing
 // the in-memory copy first is what stops the next Put from writing all
 // 30,000 stale manifest rows straight back out.
 func (s *Store) Reset(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := os.RemoveAll(s.dir); err != nil {
+	// Everything in dir goes except the manifest's lock file, which is
+	// about to be taken to write the empty manifest: it carries no data,
+	// and removing a file that another process (or, on Windows, this one)
+	// holds open is exactly what the lock exists to make unnecessary.
+	entries, err := os.ReadDir(s.dir)
+	if err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("store: reset: %w", err)
 	}
-	if err := os.MkdirAll(s.dir, 0o755); err != nil {
-		return fmt.Errorf("store: reset: %w", err)
+	for _, entry := range entries {
+		if entry.Name() == manifestLockName {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(s.dir, entry.Name())); err != nil {
+			return fmt.Errorf("store: reset: %w", err)
+		}
 	}
 	s.collections = map[string]*chromem.Collection{}
 	s.manifest = map[string]manifestEntry{}
@@ -834,7 +929,9 @@ func (s *Store) Reset(ctx context.Context) error {
 	// identically (loadManifest treats a missing file as empty), but an
 	// empty manifest.json is the difference between "reset ran" and "this
 	// database was never written to."
-	return s.saveManifest()
+	return s.updateManifest(func(manifest map[string]manifestEntry) {
+		clear(manifest)
+	})
 }
 
 // VacuumOptions configures a Vacuum pass.

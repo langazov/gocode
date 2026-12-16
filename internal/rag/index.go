@@ -44,8 +44,10 @@ type IndexOptions struct {
 	// Progress, when set, is called as indexing moves through its stages:
 	// "walking" (done=total=0 — the walk itself isn't incremental), then
 	// "embedding" (done/total updating live as batches complete — see
-	// embed.Client.EmbedWithProgress), then "storing" (done=total=records
-	// written). Nil is the zero-cost default; a caller driving a background
+	// embed.Client.EmbedWithProgress) interleaved with "storing" (done =
+	// records written so far) each time a group of batches is persisted, and
+	// a final "storing" with done=total=records written. Nil is the
+	// zero-cost default; a caller driving a background
 	// job's status (see cmd/rag-plugin's job registry) is the intended user,
 	// not routine indexing.
 	Progress func(stage string, done, total int)
@@ -84,6 +86,22 @@ type Indexer struct {
 	// language-agnostic sliding window, unchanged from before this field
 	// existed.
 	LSP chunk.SymbolResolver
+}
+
+// flushSize is how many chunks are embedded between writes to the store: one
+// full round of the embedder's concurrent batches. Smaller would idle some
+// of that concurrency on every round; larger only raises what a failure
+// costs.
+func (idx *Indexer) flushSize() int {
+	batch := idx.Embedder.BatchSize
+	if batch <= 0 {
+		batch = embed.DefaultBatchSize
+	}
+	concurrency := idx.Embedder.Concurrency
+	if concurrency <= 0 {
+		concurrency = embed.DefaultConcurrency
+	}
+	return batch * concurrency
 }
 
 // Index (re)indexes opts.Root: walks and chunks the tree, embeds only chunks
@@ -147,21 +165,37 @@ func (idx *Indexer) Index(ctx context.Context, opts IndexOptions) (IndexSummary,
 	}
 	summary.ChunksRemoved = len(staleIDs)
 
-	if len(toEmbed) > 0 {
-		opts.reportProgress("embedding", 0, len(toEmbed))
-		texts := make([]string, len(toEmbed))
-		for i, c := range toEmbed {
+	// Embed and store one group at a time rather than everything and then
+	// everything. Embedding is the slow, metered half of an index, and with
+	// a single Put at the very end one batch failing after its retries — a
+	// rate limit that outlasted the backoff, the network dropping an hour
+	// in — threw away every vector already paid for: nothing had reached
+	// the store, so the retry started again from the first chunk. A stored
+	// chunk's hash is in the manifest, which is exactly what the diff above
+	// reads, so now a retry embeds only what the failed run did not get to.
+	group := idx.flushSize()
+	stored := 0
+	now := time.Now().Unix()
+	for start := 0; start < len(toEmbed); start += group {
+		part := toEmbed[start:min(start+group, len(toEmbed))]
+		if start == 0 {
+			opts.reportProgress("embedding", 0, len(toEmbed))
+		}
+		texts := make([]string, len(part))
+		for i, c := range part {
 			texts[i] = c.Content
 		}
-		vectors, err := idx.Embedder.EmbedWithProgress(ctx, texts, func(done, total int) {
-			opts.reportProgress("embedding", done, total)
+		vectors, err := idx.Embedder.EmbedWithProgress(ctx, texts, func(done, _ int) {
+			opts.reportProgress("embedding", start+done, len(toEmbed))
 		})
 		if err != nil {
-			return IndexSummary{}, fmt.Errorf("rag: embed %d chunks: %w", len(toEmbed), err)
+			return IndexSummary{}, fmt.Errorf("rag: embed %d chunks (%d stored before the failure and kept): %w", len(toEmbed), stored, err)
 		}
-		now := time.Now().Unix()
-		records := make([]store.Record, 0, len(toEmbed))
-		for i, c := range toEmbed {
+		// The embedder counts only what it sent, so a group holding a blank
+		// chunk would otherwise finish one short of its own size.
+		opts.reportProgress("embedding", start+len(part), len(toEmbed))
+		records := make([]store.Record, 0, len(part))
+		for i, c := range part {
 			if vectors[i] == nil {
 				// Nothing embeddable in this chunk (blank content — the
 				// chunker filters those out, so this is a backstop): storing
@@ -186,12 +220,15 @@ func (idx *Indexer) Index(ctx context.Context, opts IndexOptions) (IndexSummary,
 			})
 		}
 		if len(records) > 0 {
-			opts.reportProgress("storing", 0, len(records))
+			opts.reportProgress("storing", stored, len(toEmbed))
 			if err := idx.Store.Put(ctx, records); err != nil {
 				return IndexSummary{}, fmt.Errorf("rag: store %d chunks: %w", len(records), err)
 			}
-			opts.reportProgress("storing", len(records), len(records))
+			stored += len(records)
 		}
+	}
+	if stored > 0 {
+		opts.reportProgress("storing", stored, stored)
 	}
 
 	if len(staleIDs) > 0 {

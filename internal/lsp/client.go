@@ -1,6 +1,7 @@
 package lsp
 
 import (
+	"container/list"
 	"context"
 	"encoding/json"
 	"os"
@@ -21,6 +22,22 @@ const (
 	syncKindIncremental     = 2
 )
 
+// writeTimeout bounds one write to a server's stdin. Open sends a whole
+// file's text, and a pipe write blocks once the buffer fills, so a server
+// that has stopped reading would otherwise hold the tool that touched the
+// file — and every later one, queued on the write lock — forever. When it
+// passes, the connection is shut down and the server is treated as crashed.
+// A variable so tests can shorten it.
+var writeTimeout = 30 * time.Second
+
+// maxOpenDocuments caps how many documents one client keeps open on its
+// server. Every open document costs a copy of its text here and another in
+// the server, and nothing ever closed one: a long session that reads its way
+// through a large repository held all of it for the life of the process.
+// Beyond the cap the least recently touched document is closed; touching it
+// again simply reopens it.
+const maxOpenDocuments = 256
+
 // Client is one running language server.
 type Client struct {
 	ServerID string
@@ -33,9 +50,26 @@ type Client struct {
 	// unless the server asked for incremental.
 	syncKind int
 
+	// started is when the handshake completed; with diedAt it tells a server
+	// that crashed at once from one that ran for a while first.
+	started time.Time
+	// reap runs cmd.Wait exactly once, whichever of Close and the death
+	// watcher gets there first.
+	reap sync.Once
+
+	// syncMu serializes document synchronisation, so the notifications for
+	// one document reach the server in the order the bookkeeping changed:
+	// without it a didClose for an evicted document could overtake, or be
+	// overtaken by, the didOpen that reopens it.
+	syncMu sync.Mutex
+
 	mu sync.Mutex
-	// files tracks open documents so didChange carries the right version.
-	files map[string]*openFile
+	// files tracks open documents so didChange carries the right version;
+	// order holds the same documents, most recently touched first, and
+	// maxOpen is the cap on them (maxOpenDocuments when zero).
+	files   map[string]*openFile
+	order   *list.List
+	maxOpen int
 	// diagnostics holds the latest push for each file, keyed by absolute path.
 	diagnostics map[string][]Diagnostic
 	// publishSeq counts publishes per file. A waiter records the count before
@@ -46,11 +80,18 @@ type Client struct {
 	// waiters are notified when a publish for their file arrives.
 	waiters map[string][]chan struct{}
 	closed  bool
+	// dead is set once the connection has gone away for any reason — Close,
+	// the server exiting, a write timing out — and diedAt records when.
+	dead   bool
+	diedAt time.Time
 }
 
 type openFile struct {
+	path    string
 	version int
 	text    string
+	// recency is this document's place in Client.order.
+	recency *list.Element
 }
 
 // Spawn starts a language server and completes the initialize handshake.
@@ -88,18 +129,79 @@ func Spawn(ctx context.Context, serverID, root string, command []string, env map
 		cmd:         cmd,
 		conn:        newConn(stdin, stdout),
 		files:       map[string]*openFile{},
+		order:       list.New(),
 		diagnostics: map[string][]Diagnostic{},
 		publishSeq:  map[string]uint64{},
 		waiters:     map[string][]chan struct{}{},
 	}
 	client.register()
+	client.conn.SetWriteTimeout(writeTimeout)
 	go client.conn.Listen()
+	go client.watch()
 
 	if err := client.initialize(ctx, initialization); err != nil {
 		client.Close()
 		return nil, err
 	}
+	client.mu.Lock()
+	client.started = time.Now()
+	client.mu.Unlock()
 	return client, nil
+}
+
+// watch waits for the connection to end and records the death. A server that
+// crashes, or whose stdin stopped accepting writes, would otherwise stay in
+// the service's table looking connected while publishing nothing; Alive is
+// what lets the service notice and start a fresh one.
+func (c *Client) watch() {
+	<-c.conn.Done()
+
+	c.mu.Lock()
+	c.dead = true
+	c.diedAt = time.Now()
+	waiters := c.waiters
+	c.waiters = map[string][]chan struct{}{}
+	c.mu.Unlock()
+	// Nothing will be published now, so nobody should sit out the timeout.
+	for _, group := range waiters {
+		for _, waiter := range group {
+			close(waiter)
+		}
+	}
+
+	// The connection can end with the process still running — a write
+	// timeout, or a server that closed stdout and lingered. Killing it is
+	// also what releases a write the closed pipe alone does not (Windows).
+	if c.cmd.Process != nil {
+		c.cmd.Process.Kill()
+	}
+	c.reapProcess()
+}
+
+// reapProcess collects the exited process so it does not linger as a zombie.
+func (c *Client) reapProcess() {
+	c.reap.Do(func() { c.cmd.Wait() })
+}
+
+// Alive reports whether the server is still connected.
+func (c *Client) Alive() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return !c.dead && !c.closed
+}
+
+// uptime is how long the server ran after its handshake, up to now or to its
+// death.
+func (c *Client) uptime() time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.started.IsZero() {
+		return 0
+	}
+	if c.dead {
+		return c.diedAt.Sub(c.started)
+	}
+	return time.Since(c.started)
 }
 
 func drainStderr(serverID string, stderr interface{ Read([]byte) (int, error) }) {
@@ -231,20 +333,45 @@ func (c *Client) Open(path string) (changed bool, err error) {
 		return false, err
 	}
 
+	c.syncMu.Lock()
+	defer c.syncMu.Unlock()
+
 	c.mu.Lock()
 	existing, seen := c.files[path]
 	if seen && existing.text == string(text) {
+		c.order.MoveToFront(existing.recency)
 		c.mu.Unlock()
 		return false, nil
 	}
-	if !seen {
-		existing = &openFile{}
+	var evicted []string
+	if seen {
+		c.order.MoveToFront(existing.recency)
+	} else {
+		existing = &openFile{path: path}
+		existing.recency = c.order.PushFront(existing)
 		c.files[path] = existing
+		limit := c.maxOpen
+		if limit <= 0 {
+			limit = maxOpenDocuments
+		}
+		for c.order.Len() > limit {
+			oldest := c.order.Remove(c.order.Back()).(*openFile)
+			delete(c.files, oldest.path)
+			evicted = append(evicted, oldest.path)
+		}
 	}
 	existing.version++
 	existing.text = string(text)
 	version := existing.version
 	c.mu.Unlock()
+
+	// Published diagnostics for a closed document are kept: they are small,
+	// and they are still the last thing the server said about the file.
+	for _, closed := range evicted {
+		c.conn.Notify("textDocument/didClose", map[string]any{
+			"textDocument": textDocumentIdentifier{URI: uriFromPath(closed)},
+		})
+	}
 
 	uri := uriFromPath(path)
 	if !seen {
@@ -285,7 +412,7 @@ func (c *Client) WaitForDiagnostics(ctx context.Context, path string, since uint
 	waiter := make(chan struct{})
 
 	c.mu.Lock()
-	if c.closed {
+	if c.closed || c.dead {
 		c.mu.Unlock()
 		return
 	}
@@ -415,7 +542,7 @@ func (c *Client) Close() error {
 	if c.cmd.Process != nil {
 		c.cmd.Process.Kill()
 	}
-	go c.cmd.Wait() // reap, without blocking shutdown
+	go c.reapProcess() // without blocking shutdown
 	return nil
 }
 

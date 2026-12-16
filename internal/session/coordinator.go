@@ -3,6 +3,8 @@ package session
 import (
 	"context"
 	"sync"
+
+	"github.com/langazov/gocode-go/internal/global"
 )
 
 // Coordinator serializes execution per key while allowing different keys to
@@ -143,8 +145,7 @@ func newEntry(ctx context.Context) *entry {
 
 func (c *Coordinator[Key]) launch(_ context.Context, key Key, e *entry, force bool) {
 	go func() {
-		err := c.drain(e.runCtx, key, force)
-		c.settle(key, e, err)
+		c.settle(key, e, c.drainRecovered(e.runCtx, key, force))
 	}()
 }
 
@@ -175,4 +176,17 @@ func (c *Coordinator[Key]) settle(key Key, e *entry, err error) {
 
 func (c *Coordinator[Key]) launchIdle(key Key, e *entry) {
 	c.launch(e.parent, key, e, false)
+}
+
+// drainRecovered runs drain and converts a panic into its error. The drain
+// executes projectors, compaction and the whole turn loop on this goroutine;
+// without the recover a nil map in any of them would take the process down,
+// and without the settle that follows the session would stay busy forever.
+func (c *Coordinator[Key]) drainRecovered(ctx context.Context, key Key, force bool) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = global.PanicError("session drain", r)
+		}
+	}()
+	return c.drain(ctx, key, force)
 }

@@ -24,6 +24,7 @@ import (
 
 	"github.com/bmatcuk/doublestar/v4"
 	"github.com/langazov/gocode-go/internal/lsp"
+	"github.com/langazov/gocode-go/internal/rag/ignore"
 )
 
 // walkConcurrency bounds how many files are chunked (read, hashed, and — when
@@ -136,9 +137,9 @@ func Walk(ctx context.Context, root string, opts Options) ([]Chunk, error) {
 	root = filepath.Clean(root)
 	prefix := strings.Trim(filepath.ToSlash(opts.PathPrefix), "/")
 
-	var ignores *ignoreStack
+	var ignores *ignore.Stack
 	if !opts.DisableGitignore {
-		ignores = newIgnoreStack(root, opts.IgnoreBase)
+		ignores = ignore.New(root, opts.IgnoreBase)
 	}
 
 	// The directory traversal itself stays single-threaded: it carries the
@@ -159,15 +160,15 @@ func Walk(ctx context.Context, root string, opts Options) ([]Chunk, error) {
 				return fs.SkipDir
 			}
 			if ignores != nil && path != root {
-				if ignores.descend(path, true) {
+				if ignores.Descend(path, true) {
 					return fs.SkipDir
 				}
-				ignores.push(path)
+				ignores.Push(path)
 			}
 			return nil
 		}
 		if ignores != nil {
-			if ignores.descend(path, false) {
+			if ignores.Descend(path, false) {
 				return nil
 			}
 			// The ignore files themselves are project metadata, not content

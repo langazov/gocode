@@ -35,6 +35,10 @@ Entry point: `cmd/gocode/main.go` → `bootStack()` assembles DB, event bus, too
 
 Everything the agent does becomes a durable event in SQLite before visible state. A turn is a sequence of `step.started → text.delta* → tool.called → tool.success → step.ended` events committed atomically with projections. The event bus (`internal/event/`) is the source of truth — projections run inside the commit transaction.
 
+`text.delta` and `reasoning.delta` are the exception: live-only, never stored as events, and batched on the way out (`internal/session/runner_deltas.go`) — published about every 40 ms, written into the stored message about twice a second. The `*.ended` event is the durable, full-text boundary. Publishing per provider token made a long answer quadratic in SQLite write time; do not reintroduce a projector on the delta definitions.
+
+Goroutines that run foreign or model-driven code (a tool, a provider stream, a session drain, a background job, a JSON-RPC handler) recover at their root with `global.PanicError`, so a panic fails that unit of work instead of the process. A new goroutine of that kind needs the same.
+
 **Adding a durable event has an ordering requirement**: define the event → register a projector → publish it. A published event with no registered projector commits successfully and updates nothing. The divergence check only detects projections that disagree, not ones that never ran.
 
 ### Package boundaries
