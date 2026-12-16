@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
 	"log"
@@ -83,21 +82,20 @@ const DefaultUsername = "gocode"
 // basicAuth middleware the TypeScript server installs when
 // OPENCODE_SERVER_PASSWORD is set (packages/opencode/src/server/server.ts).
 //
-// Both values are hashed before comparison so the comparison's duration does
-// not depend on how long a correct prefix the caller guessed, or on the
-// length of the secret.
+// The comparison is constant-time in the bytes compared, so a wrong guess
+// takes as long as a nearly right one. It does reveal whether the lengths
+// match, which is the usual trade for not transforming the secret at all.
 func BasicAuth(handler http.Handler, username, password string) http.Handler {
 	if username == "" {
 		username = DefaultUsername
 	}
-	wantUser := sha256.Sum256([]byte(username))
-	wantPass := sha256.Sum256([]byte(password))
+	wantUser, wantPass := []byte(username), []byte(password)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		user, pass, ok := r.BasicAuth()
-		gotUser := sha256.Sum256([]byte(user))
-		gotPass := sha256.Sum256([]byte(pass))
-		userOK := subtle.ConstantTimeCompare(gotUser[:], wantUser[:]) == 1
-		passOK := subtle.ConstantTimeCompare(gotPass[:], wantPass[:]) == 1
+		// Both comparisons always run, so a wrong user name is not
+		// distinguishable from a wrong password by timing.
+		userOK := subtle.ConstantTimeCompare([]byte(user), wantUser) == 1
+		passOK := subtle.ConstantTimeCompare([]byte(pass), wantPass) == 1
 		if !ok || !userOK || !passOK {
 			w.Header().Set("WWW-Authenticate", `Basic realm="gocode", charset="UTF-8"`)
 			writeError(w, http.StatusUnauthorized, "unauthorized")
