@@ -202,6 +202,30 @@ behind it. This is why the runner has no provider branches.
 `StreamEvent` carries text deltas, reasoning deltas, tool calls, usage, cost
 and errors through a single channel, in the order the provider produced them.
 
+A provider whose reasoning comes in delimited blocks also emits
+`reasoning-end` when one closes, carrying what the block needs to be sent
+back. Only the Anthropic adapter does today.
+
+### Thinking blocks on Anthropic
+
+Anthropic signs each thinking block and requires it — signature included — on
+the request that returns that step's tool results. The adapter reads the
+`signature_delta`, the runner stores one reasoning part per block, and
+`convertMessage` sends each back as it came: `thinking` with its signature
+(even when its text is empty), or `redacted_thinking` with its data. A block
+with no signature is left out for Anthropic, Bedrock and Vertex, and sent
+unchanged to other services that only borrow the wire format.
+
+Newer models also bind a thinking block to everything before it — system
+prompt, tools, earlier messages — and answer 400 "bound to a different
+conversation" when that prefix changed. The runner keeps requests append-only
+where it can, but compaction, pruning, plan mode's reminder and an MCP server
+connecting mid-session all change the prefix deliberately. `prefix.go`
+recovers: the request is re-sent once with
+`thinking.block_binding.prefix_mismatch_behavior: "drop_block"` (or, with
+thinking off, with the thinking blocks removed), and the conversation is
+remembered so later requests do the same without a failed first attempt.
+
 ### Rate limits
 
 A 429 from any wire format is lowered to `llm.RateLimitError`

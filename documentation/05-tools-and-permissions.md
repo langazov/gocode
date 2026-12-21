@@ -79,12 +79,12 @@ mindmap
 
 | Tool | Does | Notes |
 |---|---|---|
-| `read` | read a file | line-numbered; reports LSP diagnostics after |
-| `write` | create/overwrite | diagnostics after |
-| `edit` | exact string replacement | fails if the target isn't unique |
+| `read` | read a file | line-numbered; 2000 lines or 50 KB a page; ends with a note saying whether more follows |
+| `write` | create/overwrite | refuses to overwrite a file the session has not read; diagnostics after |
+| `edit` | string replacement | fails if the target isn't unique or the file changed since it was read; see below |
 | `apply_patch` | multi-hunk structured patch | for larger coordinated edits |
-| `glob` | find files by pattern | `doublestar`, honours ignore rules |
-| `grep` | search file contents | |
+| `glob` | find files by pattern | `doublestar`, honours ignore rules; 500 paths unless `limit` says otherwise |
+| `grep` | search file contents | 200 matches unless `limit` says otherwise |
 | `bash` | run a command | permission-gated, see below |
 | `webfetch` | fetch a URL | |
 | `websearch` | search the web | |
@@ -97,6 +97,49 @@ Registration is conditional — `todowrite` needs a database, `skill` needs a
 skill registry, `question` needs an asker, and the plan tools need an agent
 switcher. A headless run without a UI simply doesn't advertise `question`,
 rather than advertising a tool that would hang.
+
+The same reasoning applies per agent. A tool the agent's rules deny for
+**every** resource is left out of the request (`Runner.advertisedTools`,
+`permission.Disabled`): the `explore` sub-agent is not shown `edit`, and only
+`build` is shown `question`. A tool denied for some resources stays — plan
+mode's `edit`, which is allowed under the plans directory.
+
+### How `edit` finds its target
+
+`oldString` is matched exactly first. When that finds nothing, two forgiving
+matchers are tried in order (`edit_match.go`):
+
+1. **Whitespace-tolerant** — line by line, ignoring indentation, trailing
+   spaces and runs of inner whitespace. When the model's indentation was off
+   by a constant prefix, `newString` is shifted to the file's depth.
+2. **Escape-tolerant** — `oldString` with literal `\n`, `\t`, `\"` written
+   out as two characters is unescaped and matched exactly.
+
+Either way the result says the match was inexact, and more than one match is
+still an error unless `replaceAll` is set. Upstream's fuzzier block-anchor
+matchers are not ported: they can pick the wrong block.
+
+### Stale files
+
+`read`, `write` and `edit` record each file's modification time per session
+(`filestate.go`). `edit` refuses a file that changed on disk after the session
+last read it; `write` additionally refuses to overwrite an existing file the
+session never read. The record is per process, and is skipped when an ACP
+client serves the file system.
+
+### What a result may cost
+
+Every result passes through the runner before it is stored
+(`internal/session/tool_output.go`):
+
+- Over **2000 lines or 50 KB**, the model gets the head, and the complete
+  output is written to `<data>/tool-output/<callID>.txt` with the path stated
+  in the result. The file tools may read that directory. Files are deleted
+  after seven days. `read` is exempt — it pages itself and says where to
+  continue.
+- A tool that **fails with output** — a build or test run that exits non-zero
+  — keeps it: the stored error is the output followed by the failure.
+- 512 KiB remains the hard cap on what is persisted at all.
 
 ## The permission engine
 
@@ -148,6 +191,7 @@ approach — the session does not abort.
 ```go
 {Action: "*",                  Resource: "*",             Effect: Allow},
 {Action: ExternalDirectoryAction, Resource: "*",          Effect: Ask},
+{Action: DoomLoopAction,       Resource: "*",             Effect: Ask},
 {Action: "read",               Resource: "*.env",         Effect: Ask},
 {Action: "read",               Resource: "*.env.*",       Effect: Ask},
 {Action: "read",               Resource: "*.env.example", Effect: Allow},
@@ -156,6 +200,11 @@ approach — the session does not abort.
 Read as a sequence: permissive by default, then carve out the dangerous cases.
 Leaving the working directory asks. Reading `.env` asks — but `.env.example`,
 which is committed and contains no secrets, doesn't.
+
+`doom_loop` is raised by the runner, not by a tool: when a call repeats the
+two before it exactly — same tool, same input — the third stops to ask before
+it runs. Its resource is the tool's name. Set `"doom_loop": "allow"` to turn
+the guard off, or `"deny"` to make a loop fail instead of asking.
 
 An agent with no permission configuration at all gets
 `MissingAgentPermissions` — deny everything. A misconfigured agent is inert,
@@ -232,6 +281,7 @@ TypeScript tool passes to `permission.assert`:
 | `apply_patch` | **every file the patch touches** | `*` |
 | `bash` | the command | **command prefix + `" *"` (arity)** |
 | `external_directory` | `dir/*` | `dir/*` |
+| `doom_loop` | the tool's name | that tool |
 | `glob` · `grep` | the pattern | `*` |
 | `webfetch` | the URL | `*` |
 | `websearch` | the query | `*` |
