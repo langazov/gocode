@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/langazov/gocode-go/internal/permission"
@@ -34,7 +35,20 @@ func NewBashTool(resolver Resolver) *BashTool {
 func (t *BashTool) Name() string { return "bash" }
 
 func (t *BashTool) Description() string {
-	return "Execute one shell command string. The working directory is the default workdir; relative workdir values resolve from it. Timeout values are milliseconds."
+	return strings.Join([]string{
+		"Run a shell command and return its combined stdout and stderr, with the exit status when it is not zero.",
+		"",
+		"Usage:",
+		"- Use it to run programs: builds, tests, linters, git, package managers. Do not use it for what a dedicated tool does: read instead of cat/head/tail, grep instead of grep/rg, glob instead of find/ls, edit or write instead of sed/echo redirection.",
+		"- Each call starts a fresh shell in the working directory: cd, environment variables and shell functions do not carry over. Use the workdir parameter, or chain with && in one command.",
+		"- Chain dependent commands with &&; make independent commands as separate calls in the same response so they run in parallel.",
+		"- Quote paths that contain spaces.",
+		"- Commands must be non-interactive: there is no terminal to answer a prompt. Pass flags such as --yes, and never start an editor or a pager (use git --no-pager, or pipe to cat).",
+		"- The default timeout is 2 minutes and the maximum 10; pass timeout in milliseconds for a slow build or test run. Do not start servers or other processes that never exit without putting them in the background and redirecting their output.",
+		"- Long output is cut off and the complete output saved to a file named in the result; search that file rather than re-running the command. Prefer quiet flags, or filter with tail or grep, when you only need the outcome.",
+		"- A command that reaches outside the working directory asks the user for permission first.",
+		"- Do not commit, push, or rewrite git history unless the user asked for it.",
+	}, "\n")
 }
 
 func (t *BashTool) InputSchema() map[string]any {

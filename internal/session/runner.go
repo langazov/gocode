@@ -20,7 +20,6 @@ import (
 	"github.com/langazov/gocode-go/internal/plugin"
 	"github.com/langazov/gocode-go/internal/skill"
 	"github.com/langazov/gocode-go/internal/tool"
-	"github.com/langazov/gocode-go/internal/tool/builtins"
 )
 
 // MaxStepsPrompt matches packages/core/src/session/runner/max-steps.ts.
@@ -76,6 +75,18 @@ type Runner struct {
 	// runner_plugins.go: tool advertisement, request assembly, tool
 	// execution, and permission asks. Nil disables every hook.
 	Plugins *plugin.Host
+
+	// Prompt, when set, supplies the base system prompt for agents that
+	// define none, the environment block, and the instruction files
+	// (AGENTS.md and friends). See system.go. nil sends only the agent's own
+	// prompt and the skills block.
+	Prompt *PromptContext
+
+	// ToolOutputDir, when set, bounds what a tool result contributes to the
+	// model's context: an oversized result is written here in full and the
+	// model gets its head plus the path. See tool_output.go. Empty leaves
+	// results unbounded up to maxPersistedToolOutputBytes.
+	ToolOutputDir string
 
 	// ContextLimit bounds the model context window for compaction budgeting.
 	// It is the static fallback: when ContextLimitResolver resolves the
@@ -199,6 +210,17 @@ type ToolPermissionInput struct {
 type turnResult struct {
 	needsContinuation bool
 	step              int
+	// truncated reports a step the output limit cut off before the model
+	// finished speaking. See continueTruncated.
+	truncated bool
+}
+
+// PermissionDisabler is the optional half of PermissionGate that answers
+// "which of these actions can this agent never perform?", so the runner can
+// leave those tools out of the request instead of advertising a tool whose
+// every call will be refused.
+type PermissionDisabler interface {
+	Disabled(sessionID, agent string, actions []string) map[string]bool
 }
 
 // Run mirrors SessionRunner.run: steer promotes during the drain, queue waits
@@ -231,6 +253,7 @@ func (r *Runner) Run(ctx context.Context, input RunInput) error {
 	for shouldRun {
 		needsContinuation := true
 		step := 1
+		truncations := 0
 		for needsContinuation {
 			result, err := r.runTurn(ctx, input.SessionID, promotion, step)
 			if err != nil {
@@ -239,6 +262,14 @@ func (r *Runner) Run(ctx context.Context, input RunInput) error {
 			needsContinuation = result.needsContinuation
 			step = result.step + 1
 			promotion = DeliverySteer
+			if result.truncated && truncations < maxTruncationContinues {
+				truncations++
+				if err := r.continueTruncated(ctx, input.SessionID); err != nil {
+					return err
+				}
+			} else if !result.truncated {
+				truncations = 0
+			}
 			if !needsContinuation {
 				needsContinuation, err = HasPending(ctx, r.DB, input.SessionID, DeliverySteer)
 				if err != nil {
@@ -520,21 +551,13 @@ func (r *Runner) runTurnAttempt(runCtx context.Context, sessionID string, step i
 	// disables them. History already holds tool calls and results, and
 	// providers reject those — or a tool_choice — in a request that declares
 	// no tools, which would fail the one turn meant to summarize.
-	var tools []llm.ToolDefinition
-	if r.Tools != nil {
-		for _, name := range r.Tools.Names() {
-			registered, _ := r.Tools.Get(name)
-			tools = append(tools, llm.ToolDefinition{
-				Name:        registered.Name(),
-				Description: registered.Description(),
-				InputSchema: registered.InputSchema(),
-			})
-		}
-	}
+	tools := r.advertisedTools(sessionID, resolved)
 	r.applyToolDefinitions(ctx, tools)
+	system := r.systemPrompt(ctx, sessionID, resolved)
+	system = r.applySystemTransform(ctx, sessionID, resolved, system)
 	// compactIfNeeded hands back the history it sized, when that is still
 	// the history: one read of the session per step instead of two.
-	messages, err := r.compactIfNeeded(ctx, runCtx, sessionID, resolved, tools)
+	messages, err := r.compactIfNeeded(ctx, runCtx, sessionID, resolved, system, tools)
 	if err != nil {
 		return turnResult{}, err
 	}
@@ -557,19 +580,6 @@ func (r *Runner) runTurnAttempt(runCtx context.Context, sessionID string, step i
 		// model reads as words it has already said.
 		llmMessages = append(llmMessages, llm.UserText("", MaxStepsPrompt))
 	}
-	system := []string{}
-	if resolved.System != "" {
-		system = append(system, resolved.System)
-	}
-	// The available-skills block rides last in the base prompt, before the
-	// plugin transform: skills are per-boot facts about the environment, not
-	// part of any agent's charter, and the transform hook owns the final
-	// ordering. Builtins.SkillPrompt renders nothing for a nil or empty
-	// registry, so a skills-free boot is unchanged.
-	if block := builtins.SkillPrompt(r.Skills); block != "" {
-		system = append(system, block)
-	}
-	system = r.applySystemTransform(ctx, sessionID, resolved, system)
 	request := llm.Request{
 		ProviderID: resolved.Model.ProviderID,
 		ModelID:    resolved.Model.ID,
@@ -587,12 +597,20 @@ func (r *Runner) runTurnAttempt(runCtx context.Context, sessionID string, step i
 	// Last, so a plugin sees — and can override — every value the runner and
 	// the reasoning variant resolved.
 	r.applyChatParams(ctx, sessionID, resolved, &request)
+	// The calls this request's history already ends with, for the doom-loop
+	// check below. See doomloop.go.
+	recentCalls := trailingToolCalls(messages)
 
 	var assistantMessageID string
 	var text strings.Builder
+	// Reasoning arrives as one or more blocks, and each is its own part: a
+	// provider that signs its reasoning (Anthropic) signs it per block and
+	// wants every block back exactly as sent. reasoningID names the block
+	// that is open, and is empty between blocks.
 	var reasoning strings.Builder
 	var textID string
 	var reasoningID string
+	var reasoningBlocks int
 	var finish string
 	var usage llm.Usage
 	var providerErr error
@@ -627,7 +645,14 @@ func (r *Runner) runTurnAttempt(runCtx context.Context, sessionID string, step i
 		if reasoningID != "" {
 			return nil
 		}
+		// The first block keeps the bare suffix every client already keys on;
+		// later ones are numbered, so the IDs still sort in stream order.
+		reasoningBlocks++
 		reasoningID = assistantMessageID + "-reasoning"
+		if reasoningBlocks > 1 {
+			reasoningID = fmt.Sprintf("%s-reasoning-%d", assistantMessageID, reasoningBlocks)
+		}
+		reasoning.Reset()
 		_, err := r.Bus.Publish(ctx, ReasoningStarted, map[string]any{
 			"sessionID":          sessionID,
 			"timestamp":          nowMillis(),
@@ -718,6 +743,37 @@ func (r *Runner) runTurnAttempt(runCtx context.Context, sessionID string, step i
 	// Streamed text is batched on its way to the bus; see runner_deltas.go.
 	deltas := newDeltaCoalescer(r.Bus, sessionID)
 	defer deltas.stopTimer()
+	// endReasoning closes the open reasoning block, storing its full text and
+	// whatever the provider attached for sending it back: a signature, or the
+	// opaque payload of a block it redacted.
+	endReasoning := func(signature, redacted string) error {
+		if reasoningID == "" {
+			return nil
+		}
+		// Nothing batched for this block may outlive it: the coalescer keys
+		// its pending text by the current part ID, and the next block reuses
+		// the stream.
+		if err := deltas.flush(ctx); err != nil {
+			return err
+		}
+		data := map[string]any{
+			"sessionID":          sessionID,
+			"timestamp":          nowMillis(),
+			"assistantMessageID": assistantMessageID,
+			"reasoningID":        reasoningID,
+			"text":               reasoning.String(),
+		}
+		if signature != "" {
+			data["signature"] = signature
+		}
+		if redacted != "" {
+			data["redacted"] = redacted
+		}
+		reasoningID = ""
+		reasoning.Reset()
+		_, err := r.Bus.Publish(ctx, ReasoningEnded, data, event.PublishOptions{})
+		return err
+	}
 turnLoop:
 	for events != nil || inflight > 0 {
 		select {
@@ -762,6 +818,26 @@ turnLoop:
 				}
 				reasoning.WriteString(streamEvent.Text)
 				if err := deltas.add(ctx, &deltas.reasoning, assistantMessageID, reasoningID, streamEvent.Text); err != nil {
+					providerErr = err
+					continue
+				}
+			case llm.EventReasoningEnd:
+				// A block with nothing to keep — no text streamed, nothing to
+				// send back — is not worth a part.
+				if reasoningID == "" && streamEvent.Signature == "" && streamEvent.Redacted == "" {
+					continue
+				}
+				if err := startAssistant(); err != nil {
+					providerErr = err
+					continue
+				}
+				// A signed block whose text is empty, or a redacted one, still
+				// has to be stored: it goes back to the provider as it came.
+				if err := startReasoning(); err != nil {
+					providerErr = err
+					continue
+				}
+				if err := endReasoning(streamEvent.Signature, streamEvent.Redacted); err != nil {
 					providerErr = err
 					continue
 				}
@@ -827,6 +903,9 @@ turnLoop:
 				}
 				// Dispatch mid-stream: the tool starts now, while the rest of
 				// the response is still arriving.
+				signature := toolCallSignature(call.Name, call.Input)
+				doomLoop := repeatsRecentCalls(recentCalls, signature)
+				recentCalls = append(recentCalls, signature)
 				inflight++
 				go r.settleTool(runCtx, sem, turnDone, toolRequest{
 					call:               call,
@@ -834,6 +913,7 @@ turnLoop:
 					sessionID:          sessionID,
 					assistantMessageID: assistantMessageID,
 					agentID:            resolved.ID,
+					doomLoop:           doomLoop,
 				}, settlements)
 				seq++
 			case llm.EventFinish:
@@ -959,7 +1039,7 @@ turnLoop:
 	// preamble to a call that never came, not an answer either. Nothing was
 	// dispatched, so re-running discards only the partial text.
 	lostToolCall := seq == 0 && toolCallFinish(finish)
-	if providerErr == nil && seq == 0 && (lostToolCall || text.Len() == 0 && reasoning.Len() == 0 && usage.Output == 0) {
+	if providerErr == nil && seq == 0 && (lostToolCall || text.Len() == 0 && reasoningBlocks == 0 && usage.Output == 0) {
 		return turnResult{}, &emptyCompletionError{
 			finish:             finish,
 			lostToolCall:       lostToolCall,
@@ -987,16 +1067,10 @@ turnLoop:
 	if err := startAssistant(); err != nil {
 		return turnResult{}, err
 	}
-	if reasoning.Len() > 0 {
-		if _, err := r.Bus.Publish(ctx, ReasoningEnded, map[string]any{
-			"sessionID":          sessionID,
-			"timestamp":          nowMillis(),
-			"assistantMessageID": assistantMessageID,
-			"reasoningID":        reasoningID,
-			"text":               reasoning.String(),
-		}, event.PublishOptions{}); err != nil {
-			return turnResult{}, err
-		}
+	// A provider that does not mark the end of its reasoning leaves the block
+	// open until the step does.
+	if err := endReasoning("", ""); err != nil {
+		return turnResult{}, err
 	}
 	if text.Len() > 0 {
 		if _, err := r.Bus.Publish(ctx, TextEnded, map[string]any{
@@ -1031,14 +1105,106 @@ turnLoop:
 		return turnResult{}, err
 	}
 
-	return turnResult{needsContinuation: needsContinuation && !declined, step: currentStep}, nil
+	return turnResult{
+		needsContinuation: needsContinuation && !declined,
+		step:              currentStep,
+		// Only a step that called nothing: one that dispatched a tool
+		// continues on its own, with the tool results as its next input.
+		truncated: seq == 0 && !isLastStep && lengthFinish(finish),
+	}, nil
+}
+
+// maxTruncationContinues bounds how many times in a row a turn is resumed
+// after hitting the output limit. A model that fills its whole output budget
+// three times running is not converging on an answer.
+const maxTruncationContinues = 3
+
+// TruncationContinuePrompt is admitted on the model's behalf when a step ends
+// with finish "length": the output limit cut it off mid-answer.
+const TruncationContinuePrompt = "Your previous response was cut off because it reached the output token limit. " +
+	"Continue from exactly where it stopped, without repeating what you already wrote. " +
+	"If you were about to write a large file or a long answer in one piece, split it into smaller steps instead."
+
+// lengthFinish reports a finish reason that means "ran out of output tokens",
+// in each protocol's spelling.
+func lengthFinish(finish string) bool {
+	switch strings.ToLower(finish) {
+	case "length", "max_tokens", "max_output_tokens", "model_length":
+		return true
+	}
+	return false
+}
+
+// continueTruncated resumes a turn the output limit cut off.
+//
+// Such a step settles like any other — finish "length", some text, no tool
+// call — and with nothing dispatched nothing asked for another step, so the
+// turn simply ended: half an answer on screen, a spinner gone, and no sign
+// that anything was missing. Upstream has the same hole.
+//
+// The nudge is admitted as a steer rather than appended to the one request:
+// it becomes part of the history, so every later request sends the same
+// conversation the model actually had. A message that existed for one request
+// only would change the prefix under the reasoning produced after it.
+func (r *Runner) continueTruncated(ctx context.Context, sessionID string) error {
+	messageID, err := id.Ascending(id.KindMessage)
+	if err != nil {
+		return err
+	}
+	_, err = Admit(ctx, r.Bus, r.DB, AdmitInput{
+		ID:        messageID,
+		SessionID: sessionID,
+		Prompt:    Prompt{Text: TruncationContinuePrompt},
+		Delivery:  DeliverySteer,
+	})
+	return err
+}
+
+// advertisedTools is the tool list for one request: everything registered,
+// minus what the agent's rules deny outright.
+//
+// A tool denied for every resource can only ever fail. Advertising it costs
+// its schema on every request and, worse, invites the call: the explore
+// subagent was shown edit, write and task, tried them, and spent steps reading
+// refusals. Ports PermissionNext.disabled from
+// packages/opencode/src/permission/next.ts. A tool denied only for some
+// resources stays — plan mode's edit, allowed under the plans directory.
+func (r *Runner) advertisedTools(sessionID string, resolved resolvedAgent) []llm.ToolDefinition {
+	if r.Tools == nil {
+		return nil
+	}
+	names := r.Tools.Names()
+	var disabled map[string]bool
+	if disabler, ok := r.Permissions.(PermissionDisabler); ok {
+		actions := make([]string, 0, len(names))
+		for _, name := range names {
+			actions = append(actions, permissionAction(name))
+		}
+		disabled = disabler.Disabled(sessionID, resolved.ID, actions)
+	}
+	tools := make([]llm.ToolDefinition, 0, len(names))
+	for _, name := range names {
+		if disabled[permissionAction(name)] {
+			continue
+		}
+		registered, ok := r.Tools.Get(name)
+		if !ok {
+			continue
+		}
+		tools = append(tools, llm.ToolDefinition{
+			Name:        registered.Name(),
+			Description: registered.Description(),
+			InputSchema: registered.InputSchema(),
+		})
+	}
+	return tools
 }
 
 // errToolsDisabled settles a tool call made on the last step, where tools are
 // disabled and nothing is dispatched.
 var errToolsDisabled = errors.New("tools are disabled: the maximum number of steps has been reached")
 
-func (r *Runner) executeTool(ctx context.Context, sessionID, assistantMessageID, agentID string, call llm.ToolCall) (string, error) {
+func (r *Runner) executeTool(ctx context.Context, sessionID, assistantMessageID, agentID string, call llm.ToolCall, doomLoop bool) (string, error) {
 	if r.Tools == nil {
 		return "", fmt.Errorf("session: no tool registry")
 	}
@@ -1053,6 +1219,21 @@ func (r *Runner) executeTool(ctx context.Context, sessionID, assistantMessageID,
 		// first. Asking before the tool's own action means a denial stops the
 		// command without the model seeing a partial approval.
 		var asks []ToolPermissionInput
+		if doomLoop {
+			// The model has now made this exact call several times running.
+			// Whether that is a loop or a poll is the user's call, not the
+			// runner's. See doomloop.go.
+			asks = append(asks, ToolPermissionInput{
+				SessionID:          sessionID,
+				Agent:              agentID,
+				Action:             permission.DoomLoopAction,
+				Resources:          []string{call.Name},
+				Save:               []string{call.Name},
+				Metadata:           map[string]any{"tool": call.Name, "input": call.Input},
+				AssistantMessageID: assistantMessageID,
+				CallID:             call.ID,
+			})
+		}
 		if scoped, ok := r.tool(call.Name).(tool.PermissionScoped); ok {
 			for _, extra := range scoped.ExtraPermissions(call.Input) {
 				if len(extra.Resources) == 0 {
@@ -1122,9 +1303,18 @@ func (r *Runner) executeTool(ctx context.Context, sessionID, assistantMessageID,
 		},
 	})
 	if err != nil {
+		// A tool may fail and still have something to say: the shell returns
+		// what the command printed alongside its exit status. That text is
+		// the whole point of a failed build or test run, and it used to be
+		// dropped here — the model was told "command exited with code 1" and
+		// nothing else.
+		if output != "" {
+			return "", &toolOutputError{output: r.boundToolOutput(call, output), cause: err}
+		}
 		return "", err
 	}
-	return r.applyToolOutput(ctx, sessionID, call.ID, call.Name, call.Input, output), nil
+	output = r.applyToolOutput(ctx, sessionID, call.ID, call.Name, call.Input, output)
+	return r.boundToolOutput(call, output), nil
 }
 
 // authorize settles one permission request. A plugin can settle it before the
@@ -1436,7 +1626,7 @@ func (r *Runner) effectiveContextLimit(model ModelRef) int {
 //
 // It returns the history it loaded when the caller can use it as the turn's
 // own — nil when it loaded none, or when a compaction just rewrote it.
-func (r *Runner) compactIfNeeded(ctx, runCtx context.Context, sessionID string, resolved resolvedAgent, tools []llm.ToolDefinition) ([]StoredMessage, error) {
+func (r *Runner) compactIfNeeded(ctx, runCtx context.Context, sessionID string, resolved resolvedAgent, system []string, tools []llm.ToolDefinition) ([]StoredMessage, error) {
 	if r.Compactor == nil {
 		return nil, nil
 	}
@@ -1448,20 +1638,26 @@ func (r *Runner) compactIfNeeded(ctx, runCtx context.Context, sessionID string, 
 	if err != nil {
 		return nil, err
 	}
-	requestTokens := 0
-	for _, message := range history {
-		requestTokens += estimateTokenBytes(len(message.Data))
-	}
-	// The turn's own system prompt, not the runner default: an agent's
-	// prompt replaces it. Tool schemas ride on every request too.
-	requestTokens += estimateTokens(resolved.System)
-	if len(tools) > 0 {
-		if encoded, err := json.Marshal(tools); err == nil {
-			requestTokens += estimateTokens(string(encoded))
-		}
-	}
+	requestTokens := estimateRequestTokens(history, system, tools)
 	if !r.Compactor.NeedsCompaction(history, contextLimit, requestTokens) {
 		return history, nil
+	}
+	// Clearing stale tool outputs is tried first: it costs no model call and
+	// keeps every message. Only when that does not make room is the history
+	// summarized.
+	pruned, err := r.pruneToolOutputs(ctx, sessionID, history)
+	if err != nil {
+		return nil, err
+	}
+	if pruned {
+		history, err = r.Messages.ListForRunner(ctx, sessionID)
+		if err != nil {
+			return nil, err
+		}
+		requestTokens = estimateRequestTokens(history, system, tools)
+		if !r.Compactor.NeedsCompaction(history, contextLimit, requestTokens) {
+			return history, nil
+		}
 	}
 	// A summary that just failed for this session is not retried on every
 	// step: each attempt is a full-history request to a provider that is

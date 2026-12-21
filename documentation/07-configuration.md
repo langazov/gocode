@@ -115,8 +115,19 @@ session titles, summaries — so those don't burn frontier-model tokens.
 
 ### `instructions`
 
-Extra files appended to the system prompt. Combine with `AGENTS.md` in the
-project root for per-repo conventions.
+Extra files appended to the system prompt: paths or globs, absolute,
+`~/`-relative, or relative to the working directory. Combine with `AGENTS.md`
+in the project root for per-repo conventions.
+
+Instruction files are read in this order, each at most 96 KB:
+
+1. Global: `$XDG_CONFIG_HOME/gocode/AGENTS.md`, or `~/.claude/CLAUDE.md` when
+   that does not exist.
+2. Project: `AGENTS.md` (or, if there is none anywhere, `CLAUDE.md`) in every
+   directory from the repository root down to the working directory.
+3. The `instructions` entries.
+
+Remote URLs are not fetched.
 
 ### `permission`
 

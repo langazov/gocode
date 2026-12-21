@@ -155,6 +155,33 @@ tool may have written a file or run a command, and is never re-run whatever
 stopped it. A partial message from the held attempt is retracted
 (`step.discarded`) so the re-issue starts from the history the first one saw.
 
+## The system prompt
+
+`Runner.systemPrompt` (`internal/session/system.go`) builds it on every step,
+most stable block first:
+
+1. **The charter** — the agent's own prompt, or `prompt/base.txt` for an agent
+   that defines none (every built-in one except `explore`).
+2. **The environment** — working directory, whether it is a git repository,
+   platform, the session's start date, and the model.
+3. **Instruction files** — the global `AGENTS.md` (or `~/.claude/CLAUDE.md`),
+   then the project's `AGENTS.md` / `CLAUDE.md` from the repository root down
+   to the working directory, then the config's `instructions` entries. Each is
+   its own block, headed `Instructions from: <path>`.
+4. **`<available_skills>`**, then the **MCP servers' own instructions**.
+
+The plugin `system.transform` hook runs over the result.
+
+Nothing in it reads the clock or the working tree, on purpose. The system
+prompt heads the provider's prompt cache, and on Anthropic models with
+preserved thinking a stored thinking block is bound to everything before it —
+a prompt that changed at midnight would invalidate the reasoning already in
+the conversation. Hence a start date rather than today's.
+
+Tools the agent's rules deny for every resource are left out of the request
+(`Runner.advertisedTools`, porting `PermissionNext.disabled`): `explore` is not
+shown `edit`. A tool denied only for some resources stays.
+
 ## Continuation and MaxSteps
 
 A turn "needs continuation" when the model called tools: it hasn't finished, it
@@ -179,6 +206,29 @@ CRITICAL - MAXIMUM STEPS REACHED
 
 You get a report of what happened instead of a truncated transcript.
 
+Two more things keep a turn from ending, or running, in the wrong place:
+
+- **Truncation.** A step that ends with finish `length` / `max_tokens` and no
+  tool call was cut off by the output limit. The runner admits
+  `TruncationContinuePrompt` as a steer and runs another step, at most three
+  times in a row. The nudge is a durable message, not something appended to
+  one request, so later requests replay the conversation the model really had.
+- **Doom loop.** A tool call identical — same tool, same input — to the two
+  before it stops to ask under the `doom_loop` permission before it runs
+  (`doomloop.go`). The comparison runs across steps, back to the newest user
+  message.
+
+## Tool results
+
+A tool's result passes through `executeTool` on its way to the transcript:
+
+- A tool that fails **with output** (a command that printed errors and exited
+  non-zero) has that output kept: the model reads the output, then the error.
+- A result over 2000 lines or 50 KB is cut to its head and written in full to
+  `<data>/tool-output/<callID>.txt`; the model is told the path and can `grep`
+  or `read` it. `read` is exempt — it pages itself. Files are removed after
+  seven days.
+
 ## Compaction
 
 The proactive check budgets against the turn model's own context window,
@@ -202,6 +252,18 @@ flowchart TD
   style F fill:#7f1d1d,stroke:#dc2626,color:#fee2e2
 ```
 
+The check sizes the request from the last settled step's reported usage — an
+exact count of everything up to it — plus an estimate of what was added since
+(`estimateRequestTokens`). Only a session with no usage on record is estimated
+whole.
+
+Before anything is summarised, `pruneToolOutputs` tries the cheap fix: tool
+outputs older than the newest 40k tokens of output, outside the last two user
+turns, are marked `time.pruned` by a `session.next.tool.pruned` event and sent
+from then on as `[Old tool result content cleared]`. The transcript keeps them.
+If that frees at least 20k tokens and brings the request back under the
+threshold, no summary is made.
+
 Detection is by error-string matching (`overflowMarkers` in `compaction.go` —
 `"context length"` and friends), because providers signal this inconsistently
 and none of them use a distinguishable status code.
@@ -213,8 +275,11 @@ and none of them use a distinguishable status code.
 2. `latestCompaction` finds any previous summary, so repeated compactions
    summarise the summary rather than losing the early conversation entirely.
 3. It publishes `compaction.started`, then runs a **separate provider stream**
-   with the summarisation prompt — this is an extra model call, not free.
-4. The summary is stored as a message and `compaction.ended` is published.
+   with the summarisation prompt — this is an extra model call, not free. The
+   text to summarise is cut from the front to fit the model's window, so the
+   summary request cannot itself overflow.
+4. The todo list, when there is one, is prepended to the verbatim tail.
+5. The summary is stored as a message and `compaction.ended` is published.
 
 The boundary is the compaction message itself: `latestCompaction` scanning
 history is what makes later turns start from the summary. (The schema also

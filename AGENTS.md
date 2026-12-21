@@ -78,7 +78,11 @@ Goroutines that run foreign or model-driven code (a tool, a provider stream, a s
 
 ### Runner loop
 
-`Runner.Run()` in `internal/session/runner.go` drains eligible durable work for one session. `Coordinator[string]` serializes execution per session ID while allowing different sessions to run concurrently. `Execution` routes session-ID keyed execution to a process-local runner. The runner also assembles each turn's system prompt: the agent's own prompt, then the `<available_skills>` block (`Runner.Skills` — without it the model cannot discover a skill by name), then the plugin `system.transform` hook.
+`Runner.Run()` in `internal/session/runner.go` drains eligible durable work for one session. `Coordinator[string]` serializes execution per session ID while allowing different sessions to run concurrently. `Execution` routes session-ID keyed execution to a process-local runner. The runner also assembles each turn's system prompt (`internal/session/system.go`): the agent's own prompt or `prompt/base.txt`, the environment block, the instruction files (`AGENTS.md` and friends), the `<available_skills>` block (`Runner.Skills` — without it the model cannot discover a skill by name), MCP server instructions, then the plugin `system.transform` hook.
+
+**Keep requests append-only.** The system prompt, the tool list and earlier messages should not change between the steps of a conversation: they head the prompt cache, and Anthropic's newer models bind stored thinking blocks to everything before them and reject a request whose prefix changed (`internal/llm/anthropic/prefix.go` recovers, at a cost). Do not put the clock or working-tree state in the system prompt; say new things in a new message at the end.
+
+Tool results are bounded in `executeTool` (`tool_output.go`): over 2000 lines or 50 KB, the model gets the head and a path under `<data>/tool-output/`. A full context is answered first by pruning old tool outputs (`context_budget.go`), then by summarizing.
 
 ### SQLite and concurrency
 

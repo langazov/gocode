@@ -38,7 +38,7 @@ var MissingAgentPermissions = Ruleset{{Action: "*", Resource: "*", Effect: Deny}
 // current tool set (reading a .env file asks; its .example counterpart is
 // still allowed). The question tool is denied here and re-allowed only for
 // build, matching agent.ts: any agent — subagents included — could otherwise
-// interrupt the user with a dialog. doom_loop remains unimplemented.
+// interrupt the user with a dialog. doom_loop asks, as it does upstream.
 func Defaults() Ruleset {
 	return Ruleset{
 		{Action: "*", Resource: "*", Effect: Allow},
@@ -63,6 +63,10 @@ func Defaults() Ruleset {
 		// Without this the directory restriction on write/edit/apply_patch is
 		// decorative: a shell command can write anywhere, and does.
 		{Action: ExternalDirectoryAction, Resource: "*", Effect: Ask},
+		// A tool call repeated identically several times running stops to
+		// ask before it runs again (agent.ts's `doom_loop: "ask"`). The
+		// runner raises it; see internal/session/doomloop.go.
+		{Action: DoomLoopAction, Resource: "*", Effect: Ask},
 		{Action: "read", Resource: "*.env", Effect: Ask},
 		{Action: "read", Resource: "*.env.*", Effect: Ask},
 		{Action: "read", Resource: "*.env.example", Effect: Allow},
@@ -73,6 +77,35 @@ func Defaults() Ruleset {
 // directory. Defined here rather than in the shell tool so the permission
 // defaults can name it without depending on the tool package.
 const ExternalDirectoryAction = "external_directory"
+
+// DoomLoopAction gates a tool call that repeats the calls before it exactly.
+// Its resource is the tool's name.
+const DoomLoopAction = "doom_loop"
+
+// Disabled reports which of the given actions the ruleset refuses outright:
+// those whose last applicable rule is a deny for every resource. A tool behind
+// such an action can never run, so it is not worth advertising to the model.
+//
+// The pattern is not consulted when finding the rule, only when reading it.
+// That is what keeps a narrowed permission alive: plan mode denies edit for
+// "*" and then allows it under the plans directory, and since the allow comes
+// last, edit is not disabled. Ports PermissionNext.disabled from
+// packages/opencode/src/permission/next.ts.
+func Disabled(actions []string, rules Ruleset) map[string]bool {
+	out := map[string]bool{}
+	for _, action := range actions {
+		var last *Rule
+		for i := range rules {
+			if Match(action, rules[i].Action) {
+				last = &rules[i]
+			}
+		}
+		if last != nil && last.Resource == "*" && last.Effect == Deny {
+			out[action] = true
+		}
+	}
+	return out
+}
 
 // Evaluate returns the last matching rule across the rulesets, defaulting to
 // ask, matching PermissionV2.evaluate.
@@ -281,6 +314,17 @@ func (e *Engine) Denied(input AssertInput) error {
 		return &BlockedError{Rules: relevant(input, rules)}
 	}
 	return nil
+}
+
+// Disabled reports which actions the session's configured rules refuse for
+// every resource. See the package-level Disabled. A ruleset that cannot be
+// loaded disables nothing: the call-time check still refuses.
+func (e *Engine) Disabled(sessionID, agent string, actions []string) map[string]bool {
+	rules, err := e.rules.Configured(sessionID, agent)
+	if err != nil {
+		return nil
+	}
+	return Disabled(actions, rules)
 }
 
 // Ask evaluates without waiting, registering a pending request when the effect

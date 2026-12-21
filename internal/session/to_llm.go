@@ -108,7 +108,12 @@ func assistantToLLM(messageID string, assistant AssistantMessage, model ModelRef
 			}
 		case "reasoning":
 			if sameModel {
-				parts = append(parts, llm.ContentPart{Type: llm.PartReasoning, Text: item.Text})
+				parts = append(parts, llm.ContentPart{
+					Type:      llm.PartReasoning,
+					Text:      item.Text,
+					Signature: item.Signature,
+					Redacted:  item.Redacted,
+				})
 			} else if item.Text != "" {
 				parts = append(parts, llm.ContentPart{Type: llm.PartText, Text: item.Text})
 			}
@@ -166,6 +171,9 @@ func assistantToLLM(messageID string, assistant AssistantMessage, model ModelRef
 func toolResultPart(item AssistantContent) (result string, isError bool) {
 	switch item.State.Status {
 	case ToolCompleted:
+		if item.Time != nil && item.Time.Pruned > 0 {
+			return PrunedToolOutput, false
+		}
 		return item.State.Output, false
 	case ToolError:
 		return item.State.Error, true

@@ -209,7 +209,7 @@ func TestReadStopsAtTheEndOfTheWindow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("a read of lines 2-4 went on past its window: %v", err)
 	}
-	if out != "2: line\n3: line\n4: line" {
+	if readBody(out) != "2: line\n3: line\n4: line" {
 		t.Errorf("got %q", out)
 	}
 

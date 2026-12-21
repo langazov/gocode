@@ -14,12 +14,19 @@ func (c *Client) Stream(ctx context.Context, request llm.Request, emit func(llm.
 	if err != nil {
 		return err
 	}
-	final, err := c.streamHandler(ctx, req, StreamHandler{
+	conversation := conversationKey(request)
+	if c.mismatched(conversation) {
+		dropInvalidThinking(&req)
+	}
+	handler := StreamHandler{
 		OnText: func(text string) {
 			emit(llm.StreamEvent{Type: llm.EventTextDelta, Text: text})
 		},
 		OnThinking: func(thinking string) {
 			emit(llm.StreamEvent{Type: llm.EventReasoningDelta, Text: thinking})
+		},
+		OnThinkingEnd: func(signature, redacted string) {
+			emit(llm.StreamEvent{Type: llm.EventReasoningEnd, Signature: signature, Redacted: redacted})
 		},
 		OnToolUse: func(id, name string, input json.RawMessage) {
 			// A tool_use block without a name — a malformed block from a
@@ -37,7 +44,15 @@ func (c *Client) Stream(ctx context.Context, request llm.Request, emit func(llm.
 			}
 			emit(llm.StreamEvent{Type: llm.EventToolCall, ToolCall: &llm.ToolCall{ID: id, Name: name, Input: parsed}})
 		},
-	})
+	}
+	final, err := c.streamHandler(ctx, req, handler)
+	if isPrefixMismatch(err) && !c.mismatched(conversation) {
+		// The request was refused before anything streamed, so nothing has
+		// been emitted and sending it again is safe. See prefix.go.
+		c.noteMismatch(conversation)
+		dropInvalidThinking(&req)
+		final, err = c.streamHandler(ctx, req, handler)
+	}
 	if err != nil {
 		emit(llm.StreamEvent{Type: llm.EventProviderError, Error: err})
 		return err
@@ -134,7 +149,7 @@ func convertRequest(request llm.Request) (Request, error) {
 		if message.Role == llm.RoleSystem {
 			continue
 		}
-		out.Messages = append(out.Messages, convertMessage(message, breakpoints)...)
+		out.Messages = append(out.Messages, convertMessage(message, breakpoints, request.ProviderID)...)
 	}
 	if request.ToolChoice == "none" {
 		out.ToolChoice = &ToolChoice{Type: "none"}
@@ -192,7 +207,7 @@ func imageBlock(part llm.ContentPart) ContentBlock {
 	}
 }
 
-func convertMessage(message llm.Message, breakpoints *llm.Breakpoints) []Message {
+func convertMessage(message llm.Message, breakpoints *llm.Breakpoints, providerID string) []Message {
 	switch message.Role {
 	case llm.RoleUser:
 		blocks := make([]ContentBlock, 0, len(message.Content))
@@ -224,7 +239,21 @@ func convertMessage(message llm.Message, breakpoints *llm.Breakpoints) []Message
 			case llm.PartReasoning:
 				// No breakpoint on a thinking block: Anthropic rejects one
 				// there, and a hint can only reach this part by hand.
-				blocks = append(blocks, ContentBlock{Type: "thinking", Thinking: part.Text})
+				//
+				// A block goes back exactly as it came, or not at all. One
+				// the API redacted is returned as its opaque payload. One
+				// with no signature cannot be verified — it was stored before
+				// signatures were kept, or came from another provider — and
+				// is left out: the API allows a missing thinking block and
+				// rejects a forged one.
+				switch {
+				case part.Redacted != "":
+					blocks = append(blocks, ContentBlock{Type: "redacted_thinking", Data: part.Redacted})
+				case part.Signature != "":
+					blocks = append(blocks, ContentBlock{Type: "thinking", Thinking: part.Text, Signature: part.Signature})
+				case !signsThinking(providerID):
+					blocks = append(blocks, ContentBlock{Type: "thinking", Thinking: part.Text})
+				}
 			case llm.PartToolCall:
 				// Anthropic requires tool_use ids to be non-empty, and pairs
 				// results to them; a call without one is dropped here rather

@@ -31,6 +31,12 @@ type ContentPart struct {
 	Input      map[string]any
 	Result     string
 	IsError    bool
+	// Signature and Redacted ride on a PartReasoning. Signature is the
+	// provider's proof that it produced the block, required to send the
+	// block back; Redacted is the opaque payload of a block whose text the
+	// provider withheld, in which case Text is empty.
+	Signature string
+	Redacted  string
 	// Mime and Data carry a PartImage: the media type and the base64-encoded
 	// bytes, without a data: prefix.
 	Mime string
@@ -168,9 +174,15 @@ func SubtractTokens(total, subset int) int {
 const (
 	EventTextDelta      = "text-delta"
 	EventReasoningDelta = "reasoning-delta"
-	EventToolCall       = "tool-call"
-	EventFinish         = "finish"
-	EventProviderError  = "provider-error"
+	// EventReasoningEnd closes one reasoning block. Only providers whose
+	// reasoning comes in delimited blocks emit it; it carries what the block
+	// needs to be sent back (Signature, or Redacted for a block with no
+	// readable text). Without it the runner treats a step's reasoning as one
+	// block that ends with the step.
+	EventReasoningEnd  = "reasoning-end"
+	EventToolCall      = "tool-call"
+	EventFinish        = "finish"
+	EventProviderError = "provider-error"
 )
 
 type ToolCall struct {
@@ -192,10 +204,13 @@ type StreamEvent struct {
 	Type     string
 	Text     string
 	ToolCall *ToolCall
-	Finish   string
-	Usage    Usage
-	Cost     float64
-	Error    error
+	// Signature and Redacted accompany EventReasoningEnd. See ContentPart.
+	Signature string
+	Redacted  string
+	Finish    string
+	Usage     Usage
+	Cost      float64
+	Error     error
 }
 
 // StreamClient executes exactly one provider turn, emitting events through

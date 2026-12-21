@@ -11,7 +11,9 @@ import (
 	"github.com/bmatcuk/doublestar/v4"
 )
 
-const defaultGlobLimit = 10000
+// defaultGlobLimit is how many paths one search returns. It was 10000: a
+// "**/*" in a large repository came back as hundreds of kilobytes of paths.
+const defaultGlobLimit = 500
 
 type GlobTool struct {
 	resolver Resolver
@@ -24,7 +26,16 @@ func NewGlobTool(resolver Resolver) *GlobTool {
 func (t *GlobTool) Name() string { return "glob" }
 
 func (t *GlobTool) Description() string {
-	return "Find files by glob pattern within the working directory. Returns relative file paths. Files excluded by .gitignore and dependency directories such as node_modules are skipped unless the pattern or path names them."
+	return strings.Join([]string{
+		"Find files by name with a glob pattern such as \"**/*.go\" or \"src/**/*_test.ts\". Returns paths relative to the searched directory, sorted.",
+		"",
+		"Usage:",
+		"- Use this instead of find or ls through bash.",
+		"- ** matches any number of directories; * matches within one path segment; {a,b} matches alternatives.",
+		"- At most 500 paths are returned unless limit says otherwise; the result says when it was cut off.",
+		"- To search inside files use grep.",
+		"- Files excluded by .gitignore and dependency directories such as node_modules are skipped unless the pattern or path names them.",
+	}, "\n")
 }
 
 func (t *GlobTool) InputSchema() map[string]any {
@@ -77,7 +88,11 @@ func (t *GlobTool) Execute(ctx context.Context, input map[string]any) (string, e
 	if len(matches) == 0 {
 		return "No files found", nil
 	}
-	return strings.Join(matches, "\n"), nil
+	output := strings.Join(matches, "\n")
+	if len(matches) >= limit {
+		output += fmt.Sprintf("\n\n(Results cut off at %d files; there may be more. Use a more specific pattern or path.)", limit)
+	}
+	return output, nil
 }
 
 // globFiles lists the files under base matching pattern, relative to base.

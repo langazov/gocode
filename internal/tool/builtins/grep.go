@@ -14,7 +14,11 @@ import (
 	"github.com/bmatcuk/doublestar/v4"
 )
 
-const defaultGrepLimit = 1000
+// defaultGrepLimit is how many matching lines one search returns. It was
+// 1000, which at up to 240 characters a line is a quarter of a megabyte of
+// matches — more than any model reads, and enough to crowd out the rest of
+// the conversation. Upstream stops at 100.
+const defaultGrepLimit = 200
 
 type GrepTool struct {
 	resolver Resolver
@@ -27,7 +31,18 @@ func NewGrepTool(resolver Resolver) *GrepTool {
 func (t *GrepTool) Name() string { return "grep" }
 
 func (t *GrepTool) Description() string {
-	return "Search file contents by regular expression within the working directory. Files excluded by .gitignore and dependency directories such as node_modules are skipped unless the path or include names them."
+	return strings.Join([]string{
+		"Search file contents with a regular expression (Go RE2 syntax). Returns matching lines grouped by file, with line numbers.",
+		"",
+		"Usage:",
+		"- Use this instead of running grep or rg through bash.",
+		"- Narrow the search with path (a directory or file) and include (a file glob such as \"*.go\" or \"*.{ts,tsx}\").",
+		"- Literal special characters need escaping: \"interface\\{\\}\" finds interface{}. The pattern is matched line by line; it cannot span lines.",
+		"- Prefix the pattern with (?i) for a case-insensitive search.",
+		"- At most 200 matches are returned unless limit says otherwise; the result says when it was cut off. Refine the pattern rather than raising the limit.",
+		"- To find files by name rather than content, use glob. For an open-ended investigation that will take many searches, delegate to the task tool.",
+		"- Files excluded by .gitignore and dependency directories such as node_modules are skipped unless path or include names them.",
+	}, "\n")
 }
 
 func (t *GrepTool) InputSchema() map[string]any {
@@ -87,7 +102,11 @@ func (t *GrepTool) Execute(ctx context.Context, input map[string]any) (string, e
 	if len(matches) == 0 {
 		return "No files found", nil
 	}
-	return formatGrepOutput(matches), nil
+	output := formatGrepOutput(matches)
+	if len(matches) >= limit {
+		output += fmt.Sprintf("\n\n(Results cut off at %d matches; there may be more. Use a more specific pattern, or path/include to search fewer files.)", limit)
+	}
+	return output, nil
 }
 
 type grepMatch struct {

@@ -31,6 +31,7 @@ func TestReadFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	out = readBody(out)
 	want := "1: one\n2: two\n3: three"
 	if out != want {
 		t.Fatalf("expected %q, got %q", want, out)
@@ -47,7 +48,7 @@ func TestReadOffsetLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out != "2: b\n3: c" {
+	if readBody(out) != "2: b\n3: c" {
 		t.Fatalf("unexpected paged output: %q", out)
 	}
 }
@@ -128,7 +129,7 @@ func TestEditMultipleMatchesRequireFlag(t *testing.T) {
 	}
 	edit := NewEditTool(resolver)
 	_, err := edit.Execute(context.Background(), map[string]any{"path": "a.txt", "oldString": "foo", "newString": "bar"})
-	if err == nil || !strings.Contains(err.Error(), "multiple exact matches") {
+	if err == nil || !strings.Contains(err.Error(), "Found 2 matches for oldString") {
 		t.Fatalf("expected multiple-match error, got %v", err)
 	}
 	_, err = edit.Execute(context.Background(), map[string]any{"path": "a.txt", "oldString": "foo", "newString": "bar", "replaceAll": true})

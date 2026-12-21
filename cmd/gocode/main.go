@@ -591,6 +591,12 @@ func bootStackWith(ctx context.Context, opts bootOptions) (*stack, error) {
 	// session leaves the repository untouched. See global.PlansDir and
 	// planReadOnlyRules.
 	plansDir := global.PlansDir(global.Resolve())
+	// Where an oversized tool result is kept in full while the model is shown
+	// its head (session.Runner.ToolOutputDir). The file tools may reach it,
+	// since being told where the rest of the output is only helps if it can
+	// be read.
+	toolOutputDir := filepath.Join(global.Resolve().Data, "tool-output")
+	pruneToolOutputs(toolOutputDir)
 
 	tools := tool.NewRegistry()
 	// The agent switcher is bound after the session service exists; plan mode
@@ -600,7 +606,7 @@ func bootStackWith(ctx context.Context, opts bootOptions) (*stack, error) {
 		Skills:     skills,
 		Asker:      questions,
 		Diagnoser:  lspService,
-		AllowPaths: []string{plansDir},
+		AllowPaths: []string{plansDir, toolOutputDir},
 	})
 	// Plugin tools register after the built-ins so a plugin can replace one
 	// by name, matching the record merge on the TypeScript side.
@@ -713,7 +719,18 @@ func bootStackWith(ctx context.Context, opts bootOptions) (*stack, error) {
 		// without this the registry backs the tool and the slash commands but
 		// the model never learns a skill's name, so none can be loaded on
 		// demand (the built-in configure-gocode one included).
-		Skills:               skills,
+		Skills: skills,
+		// What the model is told about where it is and how to behave: the
+		// base prompt for agents that bring none, the environment block, and
+		// the AGENTS.md-style instruction files. See session/system.go.
+		Prompt: &session.PromptContext{
+			Workdir:         workdir,
+			ConfigDir:       global.Make().Config,
+			Home:            global.Resolve().Home,
+			Instructions:    cfg.Instructions,
+			MCPInstructions: mcpService.Instructions,
+		},
+		ToolOutputDir:        toolOutputDir,
 		Model:                session.ModelRef{ProviderID: providerID, ID: modelID, Variant: lastUsed.Variant},
 		Permissions:          &session.EnginePermissionGate{Engine: permissionEngine},
 		Plugins:              plugins,
@@ -725,12 +742,8 @@ func bootStackWith(ctx context.Context, opts bootOptions) (*stack, error) {
 		// The same service the question tool asks through, so a runner-issued
 		// question (currently only "the network is down, keep waiting?")
 		// reaches the interface on the path that already exists for one.
-		Asker: questions,
-		Compactor: &session.Compactor{
-			Bus:      bus,
-			Provider: streamClient,
-			Settings: session.DefaultCompactionSettings(),
-		},
+		Asker:     questions,
+		Compactor: newCompactor(bus, streamClient, catalog, database),
 	}
 	execution := session.NewExecution(&session.DBSessionLookup{DB: database}, runner)
 	// A drain failure is reported twice, on purpose. The background log takes
@@ -764,11 +777,7 @@ func bootStackWith(ctx context.Context, opts bootOptions) (*stack, error) {
 	tools.Register(builtins.NewPlanExitTool(questions, service))
 	agentRules.Sessions = service
 	service.Execution = execution
-	service.Compactor = &session.Compactor{
-		Bus:      bus,
-		Provider: streamClient,
-		Settings: session.DefaultCompactionSettings(),
-	}
+	service.Compactor = newCompactor(bus, streamClient, catalog, database)
 	service.DefaultModel = session.ModelRef{ProviderID: providerID, ID: modelID, Variant: lastUsed.Variant}
 	// The task tool closes the loop between the tool layer and the session
 	// layer through the tool.Spawner seam: builtins cannot import session

@@ -92,13 +92,21 @@ const (
 
 // AssistantContent is the text | reasoning | tool tagged union.
 type AssistantContent struct {
-	Type     string       `json:"type"`
-	ID       string       `json:"id"`
-	Text     string       `json:"text,omitempty"`
-	Name     string       `json:"name,omitempty"`
-	Provider *ToolMeta    `json:"provider,omitempty"`
-	State    *ToolState   `json:"state,omitempty"`
-	Time     *ContentTime `json:"time,omitempty"`
+	Type string `json:"type"`
+	ID   string `json:"id"`
+	Text string `json:"text,omitempty"`
+	// Signature and Redacted belong to a reasoning part, and exist to send it
+	// back. Anthropic signs each thinking block and requires the block,
+	// signature included, on the request that returns its tool results;
+	// Redacted is the opaque payload of a block whose text the provider
+	// withheld. Both are meaningless to anything but the provider that issued
+	// them.
+	Signature string       `json:"signature,omitempty"`
+	Redacted  string       `json:"redacted,omitempty"`
+	Name      string       `json:"name,omitempty"`
+	Provider  *ToolMeta    `json:"provider,omitempty"`
+	State     *ToolState   `json:"state,omitempty"`
+	Time      *ContentTime `json:"time,omitempty"`
 }
 
 type ToolMeta struct {

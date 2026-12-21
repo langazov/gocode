@@ -200,6 +200,7 @@ func TestStreamClientInterface(t *testing.T) {
 	}
 	want := []string{
 		llm.EventReasoningDelta,
+		llm.EventReasoningEnd,
 		llm.EventTextDelta,
 		llm.EventTextDelta,
 		llm.EventToolCall,
@@ -217,7 +218,7 @@ func TestStreamClientInterface(t *testing.T) {
 	if finish.Finish != "tool_use" || finish.Usage.Output != 42 || finish.Usage.Input != 25 {
 		t.Fatalf("unexpected finish event: %+v", finish)
 	}
-	call := events[3].ToolCall
+	call := events[4].ToolCall
 	if call == nil || call.Name != "bash" {
 		t.Fatalf("unexpected tool call: %+v", call)
 	}

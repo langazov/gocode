@@ -70,11 +70,13 @@ var (
 )
 
 type ContentBlock struct {
-	Type         string          `json:"type"`
-	Source       *Source         `json:"source,omitempty"`
-	Text         string          `json:"text,omitempty"`
-	Thinking     string          `json:"thinking,omitempty"`
-	Signature    string          `json:"signature,omitempty"`
+	Type      string  `json:"type"`
+	Source    *Source `json:"source,omitempty"`
+	Text      string  `json:"text,omitempty"`
+	Thinking  string  `json:"thinking,omitempty"`
+	Signature string  `json:"signature,omitempty"`
+	// Data is the opaque payload of a redacted_thinking block.
+	Data         string          `json:"data,omitempty"`
 	ID           string          `json:"id,omitempty"`
 	Name         string          `json:"name,omitempty"`
 	Input        json.RawMessage `json:"input,omitempty"`
@@ -128,6 +130,14 @@ type Request struct {
 type Thinking struct {
 	Type         string `json:"type"`
 	BudgetTokens int    `json:"budget_tokens,omitempty"`
+	// BlockBinding is set only to recover a conversation whose stored
+	// thinking no longer matches its prefix. See prefix.go.
+	BlockBinding *BlockBinding `json:"block_binding,omitempty"`
+}
+
+// BlockBinding carries thinking.block_binding.
+type BlockBinding struct {
+	PrefixMismatchBehavior string `json:"prefix_mismatch_behavior,omitempty"`
 }
 
 type Usage struct {
@@ -213,9 +223,13 @@ func rateLimited(provider string, res *http.Response, message string) error {
 type StreamHandler struct {
 	OnText     func(text string)
 	OnThinking func(thinking string)
-	OnToolUse  func(id, name string, input json.RawMessage)
-	OnMessage  func(response *Response)
-	OnError    func(err error)
+	// OnThinkingEnd fires when a thinking block closes, with the signature
+	// the API attached to it, or when a redacted_thinking block arrives, with
+	// its opaque data. Either is what the block needs to be sent back.
+	OnThinkingEnd func(signature, redacted string)
+	OnToolUse     func(id, name string, input json.RawMessage)
+	OnMessage     func(response *Response)
+	OnError       func(err error)
 }
 
 func (c *Client) newRequest(ctx context.Context, req Request) (*http.Request, error) {
@@ -235,6 +249,9 @@ func (c *Client) newRequest(ctx context.Context, req Request) (*http.Request, er
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("anthropic-version", apiVersion)
 	httpReq.Header.Set("anthropic-beta", betaHeaderFor(req))
+	if req.Thinking != nil && req.Thinking.BlockBinding != nil {
+		httpReq.Header.Set("anthropic-beta", betaHeaderFor(req)+","+bindingControlsBeta)
+	}
 	signed, err := c.Options.Authenticate(httpReq, body)
 	if err != nil {
 		return nil, err
@@ -396,6 +413,7 @@ func readSSE(reader io.Reader, handler StreamHandler) (*Response, error) {
 					Type        string `json:"type"`
 					Text        string `json:"text"`
 					Thinking    string `json:"thinking"`
+					Signature   string `json:"signature"`
 					PartialJSON string `json:"partial_json"`
 				} `json:"delta"`
 			}
@@ -414,6 +432,12 @@ func readSSE(reader io.Reader, handler StreamHandler) (*Response, error) {
 				if handler.OnThinking != nil {
 					handler.OnThinking(e.Delta.Thinking)
 				}
+			case "signature_delta":
+				// One per thinking block, just before it closes. Dropping it
+				// made every stored thinking block unsendable: the API
+				// requires the block, signature and all, on the request that
+				// returns its tool results.
+				assembled[e.Index].Signature += e.Delta.Signature
 			case "input_json_delta":
 				assembled[e.Index].Input = append(assembled[e.Index].Input, e.Delta.PartialJSON...)
 			}
@@ -425,6 +449,16 @@ func readSSE(reader io.Reader, handler StreamHandler) (*Response, error) {
 				block := assembled[e.Index]
 				if block.Type == "tool_use" && handler.OnToolUse != nil {
 					handler.OnToolUse(block.ID, block.Name, block.Input)
+				}
+				if handler.OnThinkingEnd != nil {
+					switch block.Type {
+					case "thinking":
+						handler.OnThinkingEnd(block.Signature, "")
+					case "redacted_thinking":
+						// Arrives whole in content_block_start; it has no
+						// text, and still has to go back like any other.
+						handler.OnThinkingEnd("", block.Data)
+					}
 				}
 			}
 		case "message_delta":
