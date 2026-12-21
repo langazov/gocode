@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/langazov/gocode-go/internal/agent"
@@ -63,6 +64,11 @@ type Server struct {
 	// (empty payloads, never 500s), so embedders that boot without one keep
 	// a working server.
 	VCSWorkdir string
+
+	// switchedModel is the model the user last switched to in this process,
+	// nil until they switch. New sessions start on it. See setModel.
+	switchedMu    sync.Mutex
+	switchedModel *session.ModelRef
 
 	// Runner supplies the model provider for one-shot calls outside any
 	// session (AI commit messages). nil disables them with a 503.
@@ -423,12 +429,32 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 	info, err := s.Session.Create(r.Context(), session.CreateInput{
 		Directory: body.Directory,
 		Title:     body.Title,
+		// A model switch is a standing choice, not a property of the one
+		// session it was made in. Without this a new session — /new, /clear —
+		// carried no model of its own and fell back to the runner's default,
+		// which is whatever was resolved when the process booted: the switch
+		// appeared to undo itself the moment the context was cleared, and
+		// only took hold after a restart.
+		Model: s.currentSwitchedModel(),
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, info)
+}
+
+// currentSwitchedModel returns a copy of the model the user last switched to,
+// or nil when they have not switched since boot — in which case a new session
+// pins nothing and resolves through the agent and the boot default as before.
+func (s *Server) currentSwitchedModel() *session.ModelRef {
+	s.switchedMu.Lock()
+	defer s.switchedMu.Unlock()
+	if s.switchedModel == nil {
+		return nil
+	}
+	ref := *s.switchedModel
+	return &ref
 }
 
 func (s *Server) listSessions(w http.ResponseWriter, r *http.Request) {
@@ -746,6 +772,10 @@ func (s *Server) setModel(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, err)
 		return
 	}
+	// From here on it is the model new sessions start on, too.
+	s.switchedMu.Lock()
+	s.switchedModel = &session.ModelRef{ProviderID: body.ProviderID, ID: body.ID, Variant: variant}
+	s.switchedMu.Unlock()
 	// Remember the last-used model per directory so restarts resume with it.
 	if info, err := s.Session.Get(r.Context(), sessionID); err == nil && info != nil {
 		_ = modelstate.Save(info.Directory, modelstate.Ref{
