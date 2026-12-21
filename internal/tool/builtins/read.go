@@ -14,6 +14,12 @@ import (
 const (
 	defaultReadLimit = 2000
 	maxLineLength    = 2000
+	// maxReadBytes caps one page of a file. The line limit alone does not
+	// bound it — two thousand lines of two thousand characters is four
+	// megabytes — and the read tool is exempt from the runner's own cap on
+	// tool results (session.selfBoundedTools) because it can say exactly how
+	// to get the next page. Matches MAX_BYTES in upstream's read.ts.
+	maxReadBytes = 50 * 1024
 )
 
 type ReadTool struct {
@@ -35,7 +41,19 @@ func NewReadToolWith(resolver Resolver, diagnoser Diagnoser) *ReadTool {
 func (t *ReadTool) Name() string { return "read" }
 
 func (t *ReadTool) Description() string {
-	return "Read a text file by line offset or list a directory page. Relative paths resolve from the working directory."
+	return strings.Join([]string{
+		"Read a text file, or list a directory.",
+		"",
+		"Usage:",
+		"- By default the first 2000 lines are returned. For a larger file pass offset (1-based line number) and limit to read a specific range; the result ends with a note saying whether more lines follow and where to continue.",
+		"- Each line is prefixed with its line number and a colon (\"42: text\"). The prefix is not part of the file: leave it out when you quote the text in an edit.",
+		"- Lines longer than 2000 characters are cut, and a page is capped at 50 KB.",
+		"- When you already know which part you need (from a grep result, an error's line number), read that range rather than the whole file.",
+		"- Read several files at once by making the calls in the same response.",
+		"- A directory path returns its entries, one per line, directories marked with a trailing slash.",
+		"- Read a file before you edit or overwrite it.",
+		"Relative paths resolve from the working directory.",
+	}, "\n")
 }
 
 func (t *ReadTool) InputSchema() map[string]any {
@@ -87,7 +105,11 @@ func (t *ReadTool) Execute(ctx context.Context, input map[string]any) (string, e
 		}
 		return readLines(ctx, strings.NewReader(content), target, offset, limit)
 	}
-	return readFile(ctx, target, offset, limit)
+	output, err := readFile(ctx, target, offset, limit)
+	if err == nil {
+		noteFileSeen(ctx, target)
+	}
+	return output, err
 }
 
 func listDirectory(dir string, offset, limit int) (string, error) {
@@ -136,9 +158,19 @@ func readLines(ctx context.Context, source io.Reader, path string, offset, limit
 	lines := newLineReader(source, maxLineLength+1)
 	var out strings.Builder
 	line := 1
+	// Why the loop stopped, for the note that ends the page. The model cannot
+	// tell a complete file from the first page of one unless it is told, and
+	// a model that assumes "complete" edits a file it has seen a tenth of.
+	reachedEOF := false
+	hitByteCap := false
 	for line < offset+limit {
+		if out.Len() >= maxReadBytes {
+			hitByteCap = true
+			break
+		}
 		text, _, err := lines.next()
 		if err == io.EOF {
+			reachedEOF = true
 			break
 		}
 		if err != nil {
@@ -163,7 +195,25 @@ func readLines(ctx context.Context, source io.Reader, path string, offset, limit
 	if out.Len() == 0 && offset > 1 && line <= offset {
 		return "", fmt.Errorf("Offset out of range for %s", path)
 	}
-	return strings.TrimRight(out.String(), "\n"), nil
+	if !reachedEOF && !hitByteCap {
+		// Stopped on the line limit: one more read says whether that was
+		// also the end of the file.
+		if _, _, err := lines.next(); err == io.EOF {
+			reachedEOF = true
+		}
+	}
+	body := strings.TrimRight(out.String(), "\n")
+	last := line - 1
+	switch {
+	case body == "":
+		return body, nil
+	case reachedEOF:
+		return body + fmt.Sprintf("\n\n(End of file - %d lines total)", last), nil
+	case hitByteCap:
+		return body + fmt.Sprintf("\n\n(Output capped at %d KB. Showing lines %d-%d; use offset=%d to continue.)", maxReadBytes/1024, offset, last, last+1), nil
+	default:
+		return body + fmt.Sprintf("\n\n(Showing lines %d-%d; the file has more. Use offset=%d to continue.)", offset, last, last+1), nil
+	}
 }
 
 func intArg(input map[string]any, key string, fallback int) int {

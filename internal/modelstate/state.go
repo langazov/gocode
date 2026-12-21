@@ -1,6 +1,11 @@
-// Package modelstate persists the last-used model per directory, mirroring
-// the original gocode behavior: after switching models in the interface,
-// restarts resume with the last-used model instead of the config default.
+// Package modelstate persists the last-used model: after switching models in
+// the interface, restarts resume with it instead of the config default.
+//
+// The choice is global. It used to be kept per directory, mirroring the
+// original, which meant a switch made in one project was forgotten in the
+// next: start gocode anywhere else and it was back on the model that
+// directory had last seen, or on the default. A model switch is a statement
+// about what the user wants to work with, not about a directory.
 package modelstate
 
 import (
@@ -37,7 +42,16 @@ func normalize(dir string) string {
 	return dir
 }
 
-// Load returns the last-used model for a directory, if any.
+// globalKey holds the last-used model regardless of directory. It cannot
+// collide with a directory entry: those are absolute paths.
+const globalKey = "*"
+
+// Load returns the last-used model, if any.
+//
+// dir is consulted only when no global choice has been recorded yet — a state
+// file written before the choice became global holds per-directory entries
+// alone, and the one for this directory is the best available answer until
+// the next switch records a global one.
 func Load(dir string) (Ref, bool) {
 	dir = normalize(dir)
 	mu.Lock()
@@ -50,11 +64,16 @@ func Load(dir string) (Ref, bool) {
 	if err := json.Unmarshal(data, &state); err != nil {
 		return Ref{}, false
 	}
+	if ref, ok := state[globalKey]; ok && ref.ProviderID != "" && ref.ModelID != "" {
+		return ref, true
+	}
 	ref, ok := state[dir]
 	return ref, ok
 }
 
-// Save records the last-used model for a directory (atomic write).
+// Save records the last-used model (atomic write). It becomes the model every
+// later start resumes with, in any directory; the directory's own entry is
+// still written so an older binary reading the same file keeps working.
 func Save(dir string, ref Ref) error {
 	dir = normalize(dir)
 	mu.Lock()
@@ -67,6 +86,7 @@ func Save(dir string, ref Ref) error {
 		state = map[string]Ref{}
 	}
 	state[dir] = ref
+	state[globalKey] = ref
 	encoded, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {
 		return err

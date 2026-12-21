@@ -76,7 +76,7 @@ Three ordering details matter:
 The model is resolved from the first source that yields one:
 
 ```
---model flag  →  per-directory saved state  →  config "model"  →  fallback probe
+--model flag  →  last-used model (global)  →  config "model"  →  fallback probe
 ```
 
 The fallback probe (`provider.Fallback`) looks for any provider with usable

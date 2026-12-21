@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 )
 
 type WriteTool struct {
@@ -25,7 +26,17 @@ func NewWriteToolWith(resolver Resolver, diagnoser Diagnoser) *WriteTool {
 func (t *WriteTool) Name() string { return "write" }
 
 func (t *WriteTool) Description() string {
-	return "Write content to one file, creating parent directories. Relative paths resolve from the working directory."
+	return strings.Join([]string{
+		"Write a file, creating it (and its parent directories) or replacing its entire contents.",
+		"",
+		"Usage:",
+		"- Use this for new files. To change part of an existing file use edit or apply_patch instead: they send only the change and cannot drop the rest of the file by accident.",
+		"- Overwriting an existing file requires having read it in this session; the write fails otherwise, and also if the file changed on disk since you read it.",
+		"- content is the complete file. Do not abbreviate with placeholders such as \"rest unchanged\".",
+		"- Do not create documentation or README files unless asked.",
+		"- The result includes any diagnostics the language server reports for the file.",
+		"Relative paths resolve from the working directory.",
+	}, "\n")
 }
 
 func (t *WriteTool) InputSchema() map[string]any {
@@ -57,9 +68,13 @@ func (t *WriteTool) Execute(ctx context.Context, input map[string]any) (string, 
 	}
 	_, statErr := os.Stat(target)
 	existed := statErr == nil
+	if err := checkFileFresh(ctx, target, path, true); err != nil {
+		return "", err
+	}
 	if err := writeText(ctx, target, []byte(content)); err != nil {
 		return "", fmt.Errorf("Unable to write %s", path)
 	}
+	noteFileSeen(ctx, target)
 	verb := "Created"
 	if existed {
 		verb = "Wrote"

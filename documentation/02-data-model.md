@@ -101,9 +101,10 @@ namespace:
 | `prompted` | input promoted into the conversation as a user message |
 | `step.started` / `step.ended` / `step.failed` | one provider turn |
 | `text.started` / `text.delta` / `text.ended` | assistant prose, streamed |
-| `reasoning.started` / `reasoning.delta` / `reasoning.ended` | thinking blocks |
+| `reasoning.started` / `reasoning.delta` / `reasoning.ended` | one thinking block; `ended` carries its `signature` or `redacted` payload when the provider sent one |
 | `tool.called` | the model asked for a tool |
 | `tool.success` / `tool.failed` | the local outcome |
+| `tool.pruned` | old tool outputs cleared from what the model is sent (the transcript keeps them) |
 | `compaction.started` / `compaction.ended` | context-window recovery |
 
 A complete turn:
@@ -193,6 +194,12 @@ message (assistant)
 This is why streaming is coherent: a `text.delta` event appends to the current
 text part, and a `tool.called` event opens a new tool part. The TUI renders
 parts in order and never has to reconcile interleaved streams.
+
+A step can hold several reasoning parts, one per thinking block the provider
+sent: `<messageID>-reasoning`, then `<messageID>-reasoning-2`, and so on. Each
+keeps the `signature` (or, for a block the provider redacted, the opaque
+`redacted` payload) it needs to be sent back. A tool part whose output was
+pruned keeps the output and gains `time.pruned`.
 
 Deltas are live-only — they are not rows in `event` — and the stored part is
 brought up to date on a slower clock than the events are published (about

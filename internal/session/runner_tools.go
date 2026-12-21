@@ -64,6 +64,9 @@ type toolRequest struct {
 	sessionID          string
 	assistantMessageID string
 	agentID            string
+	// doomLoop marks a call identical to the ones just before it. See
+	// doomloop.go.
+	doomLoop bool
 }
 
 func (r *Runner) toolConcurrency() int {
@@ -158,5 +161,5 @@ func (r *Runner) executeToolRecovered(ctx context.Context, req toolRequest) (out
 			output, err = "", global.PanicError("tool "+req.call.Name, rec)
 		}
 	}()
-	return r.executeTool(ctx, req.sessionID, req.assistantMessageID, req.agentID, req.call)
+	return r.executeTool(ctx, req.sessionID, req.assistantMessageID, req.agentID, req.call, req.doomLoop)
 }

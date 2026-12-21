@@ -28,7 +28,19 @@ func NewEditToolWith(resolver Resolver, diagnoser Diagnoser) *EditTool {
 func (t *EditTool) Name() string { return "edit" }
 
 func (t *EditTool) Description() string {
-	return "Replace exact text in one file. Relative paths resolve from the working directory."
+	return strings.Join([]string{
+		"Replace text in one file: oldString is found in the file and replaced with newString.",
+		"",
+		"Usage:",
+		"- Read the file first. Copy oldString from the read result exactly as it appears, indentation included, but without the line-number prefix (\"42: \").",
+		"- oldString must identify exactly one place in the file. If it occurs more than once the edit fails: include a few surrounding lines to make it unique, or set replaceAll to change every occurrence (useful for renaming).",
+		"- Keep oldString as short as uniqueness allows; a whole function is rarely needed to change one line.",
+		"- newString replaces oldString entirely and must differ from it. Preserve the file's indentation style.",
+		"- To create a file or replace its whole contents use write; for several coordinated changes across files use apply_patch.",
+		"- The edit fails if the file changed on disk since you last read it. Read it again and retry.",
+		"- The result is a diff of what changed, followed by any diagnostics the language server reports for the file. Fix errors it reports before moving on.",
+		"Relative paths resolve from the working directory.",
+	}, "\n")
 }
 
 func (t *EditTool) InputSchema() map[string]any {
@@ -74,6 +86,9 @@ func (t *EditTool) Execute(ctx context.Context, input map[string]any) (string, e
 	if err != nil {
 		return "", err
 	}
+	if err := checkFileFresh(ctx, target, path, false); err != nil {
+		return "", err
+	}
 	raw, err := readText(ctx, target)
 	if err != nil {
 		return "", fmt.Errorf("Unable to edit %s", path)
@@ -82,24 +97,42 @@ func (t *EditTool) Execute(ctx context.Context, input map[string]any) (string, e
 	ending := detectLineEnding(text)
 	oldString = convertToLineEnding(oldString, ending)
 	newString = convertToLineEnding(newString, ending)
-	replacements := countOccurrences(text, oldString)
-	if replacements == 0 {
-		return "", fmt.Errorf("Could not find oldString in the file. It must match exactly, including whitespace and indentation.")
+	targets, how := findEditTargets(text, oldString)
+	if len(targets) == 0 {
+		return "", fmt.Errorf("Could not find oldString in %s. It must match the file's current text, including indentation. Read the file again and copy the lines to replace from the result, without the line-number prefix.", path)
 	}
-	if replacements > 1 && !replaceAll {
-		return "", fmt.Errorf("Found multiple exact matches for oldString. Provide more surrounding context or set replaceAll to true.")
+	if len(targets) > 1 && !replaceAll {
+		return "", fmt.Errorf("Found %d matches for oldString in %s. Include more surrounding lines so it matches exactly one place, or set replaceAll to true to change them all.", len(targets), path)
 	}
-	var replaced string
-	if replaceAll {
-		replaced = strings.ReplaceAll(text, oldString, newString)
-	} else {
-		replaced = strings.Replace(text, oldString, newString, 1)
+	// Back to front, so earlier offsets stay valid as the text changes.
+	replaced := text
+	for i := len(targets) - 1; i >= 0; i-- {
+		target := targets[i]
+		replacement := newString
+		switch how {
+		case matchWhitespace:
+			replacement = prepareWhitespaceReplacement(text[target.start:target.end], oldString, newString)
+		case matchEscapes:
+			replacement = unescapeLiteral(newString)
+		}
+		replaced = replaced[:target.start] + replacement + replaced[target.end:]
+	}
+	if replaced == text {
+		return "", fmt.Errorf("No changes to apply: the replacement is identical to the text it matched.")
 	}
 	output := joinBOM(replaced, bom)
 	if err := writeText(ctx, target, []byte(output)); err != nil {
 		return "", fmt.Errorf("Unable to edit %s", path)
 	}
-	return formatEditOutput(target, replacements, text, replaced) + diagnosticsFooter(ctx, t.diagnoser, target), nil
+	noteFileSeen(ctx, target)
+	result := formatEditOutput(target, len(targets), text, replaced)
+	switch how {
+	case matchWhitespace:
+		result += "\nNote: oldString did not match exactly; it was matched ignoring whitespace differences. Check the diff above."
+	case matchEscapes:
+		result += "\nNote: oldString did not match exactly; it was matched after unescaping literal escape sequences. Check the diff above."
+	}
+	return result + diagnosticsFooter(ctx, t.diagnoser, target), nil
 }
 
 // splitBOM and joinBOM defer to internal/patch, which already had the correct
@@ -129,23 +162,6 @@ func convertToLineEnding(text, ending string) string {
 		return normalized
 	}
 	return strings.ReplaceAll(normalized, "\n", "\r\n")
-}
-
-func countOccurrences(content, search string) int {
-	if search == "" {
-		return len(content) + 1
-	}
-	count := 0
-	offset := 0
-	for {
-		index := strings.Index(content[offset:], search)
-		if index == -1 {
-			break
-		}
-		count++
-		offset += index + len(search)
-	}
-	return count
 }
 
 // formatEditOutput renders the result as a real unified diff of the whole

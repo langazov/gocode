@@ -65,6 +65,12 @@ var (
 		Type:    "session.next.tool.failed",
 		Durable: &event.DurableDef{Aggregate: "sessionID", Version: 1},
 	}
+	// ToolsPruned clears old tool outputs from what the model is sent, without
+	// removing them from the transcript. See context_budget.go.
+	ToolsPruned = event.Definition{
+		Type:    "session.next.tool.pruned",
+		Durable: &event.DurableDef{Aggregate: "sessionID", Version: 1},
+	}
 	TextStarted = event.Definition{
 		Type:    "session.next.text.started",
 		Durable: &event.DurableDef{Aggregate: "sessionID", Version: 1},
@@ -128,6 +134,7 @@ func RegisterRunnerProjectors(bus *event.Bus) {
 	bus.Project(ToolMetaUpdated, projectToolMetaUpdated)
 	bus.Project(ToolSuccess, projectToolSettled)
 	bus.Project(ToolFailed, projectToolSettled)
+	bus.Project(ToolsPruned, projectToolsPruned)
 	bus.Project(TextStarted, projectContentStarted)
 	bus.Project(textCheckpoint, projectContentDelta)
 	bus.Project(TextEnded, projectContentEnded)
@@ -348,6 +355,60 @@ func projectToolSettled(ctx context.Context, tx *sql.Tx, payload event.Payload) 
 	})
 }
 
+// projectToolsPruned stamps time.pruned on each named tool part. The output
+// stays in the row — the interface still shows it — and ToLLMMessages sends a
+// placeholder in its place from then on.
+func projectToolsPruned(ctx context.Context, tx *sql.Tx, payload event.Payload) error {
+	pruned := asInt64(payload.Data["timestamp"])
+	parts, _ := payload.Data["parts"].([]any)
+	byMessage := map[string]map[string]bool{}
+	var order []string
+	for _, raw := range parts {
+		entry, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		messageID, _ := entry["assistantMessageID"].(string)
+		callID, _ := entry["callID"].(string)
+		if messageID == "" || callID == "" {
+			continue
+		}
+		if byMessage[messageID] == nil {
+			byMessage[messageID] = map[string]bool{}
+			order = append(order, messageID)
+		}
+		byMessage[messageID][callID] = true
+	}
+	for _, messageID := range order {
+		calls := byMessage[messageID]
+		err := updateAssistant(ctx, tx, messageID, func(message map[string]any) {
+			content := contentSlice(message)
+			for i := range content {
+				part, ok := content[i].(map[string]any)
+				if !ok || part["type"] != "tool" {
+					continue
+				}
+				partID, _ := part["id"].(string)
+				if !calls[partID] {
+					continue
+				}
+				partTime, _ := part["time"].(map[string]any)
+				if partTime == nil {
+					partTime = map[string]any{}
+				}
+				partTime["pruned"] = pruned
+				part["time"] = partTime
+				content[i] = part
+			}
+			message["content"] = content
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func projectCompactionEnded(ctx context.Context, tx *sql.Tx, payload event.Payload) error {
 	data := payload.Data
 	messageID, _ := data["messageID"].(string)
@@ -446,6 +507,14 @@ func projectContentEnded(ctx context.Context, tx *sql.Tx, payload event.Payload)
 				continue
 			}
 			part["text"] = fullText
+			// What a provider needs to accept its own reasoning back: see
+			// AssistantContent.Signature.
+			if signature, _ := payload.Data["signature"].(string); signature != "" {
+				part["signature"] = signature
+			}
+			if redacted, _ := payload.Data["redacted"].(string); redacted != "" {
+				part["redacted"] = redacted
+			}
 			partTime, _ := part["time"].(map[string]any)
 			if partTime == nil {
 				partTime = map[string]any{}

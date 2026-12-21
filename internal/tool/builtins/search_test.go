@@ -95,8 +95,11 @@ func TestSearchRespectsTheResultLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := len(strings.Split(strings.TrimSpace(out), "\n")); got != 5 {
+	if got := len(strings.Split(strings.TrimSpace(readBody(out)), "\n")); got != 5 {
 		t.Errorf("glob returned %d paths, want the limit of 5:\n%s", got, out)
+	}
+	if !strings.Contains(out, "Results cut off at 5 files") {
+		t.Errorf("a result cut off at the limit must say so:\n%s", out)
 	}
 
 	out, err = NewGrepTool(resolver).Execute(context.Background(), map[string]any{

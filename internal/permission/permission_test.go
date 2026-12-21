@@ -422,3 +422,29 @@ func TestDefaultsDenyQuestionForEveryoneButBuild(t *testing.T) {
 		t.Fatalf("question under build = %q, want allow", rule.Effect)
 	}
 }
+
+// A tool is disabled only when the last rule for its action refuses every
+// resource; a later, narrower allow keeps it available.
+func TestDisabled(t *testing.T) {
+	rules := Ruleset{
+		{Action: "*", Resource: "*", Effect: Allow},
+		{Action: "question", Resource: "*", Effect: Deny},
+		{Action: "edit", Resource: "*", Effect: Deny},
+		{Action: "edit", Resource: "/plans/*", Effect: Allow},
+		{Action: "read", Resource: "*.env", Effect: Deny},
+		{Action: "bash", Resource: "*", Effect: Deny},
+		{Action: "bash", Resource: "*", Effect: Ask},
+	}
+	got := Disabled([]string{"question", "edit", "read", "bash", "grep"}, rules)
+	if !got["question"] {
+		t.Error("an action denied for every resource is disabled")
+	}
+	for _, action := range []string{"edit", "read", "bash", "grep"} {
+		if got[action] {
+			t.Errorf("%s must stay available", action)
+		}
+	}
+	if all := Disabled([]string{"anything"}, MissingAgentPermissions); !all["anything"] {
+		t.Error("a deny-all ruleset disables every action")
+	}
+}

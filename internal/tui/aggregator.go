@@ -270,7 +270,13 @@ func (t *tree) apply(e client.Event) bool {
 			return false
 		}
 		delete(node.Text, messageID)
-		delete(node.Reasoning, messageID+"-reasoning")
+		// A step can hold several reasoning blocks: "<id>-reasoning", then
+		// "<id>-reasoning-2", and so on.
+		for key := range node.Reasoning {
+			if strings.HasPrefix(key, messageID+"-reasoning") {
+				delete(node.Reasoning, key)
+			}
+		}
 		t.dirty[sessionID] = true
 		return true
 	case "session.next.step.waiting":

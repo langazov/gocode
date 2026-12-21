@@ -127,6 +127,14 @@ Known deliberate divergences:
 | `/api/vcs` and `/api/vcs/diff` take no `directory` parameter | this server is one project per process (`bootStack`); the TS server is multi-project and resolves the worktree per request. The desktop client's `/api/vcs/git/*` routes (no TS counterpart) do take one, since the client groups sessions by project folder |
 | Narrow-terminal sidebar drawer starts closed and reserves no chat columns | TS opens it by default with its 42 columns reserved; on an 80-column terminal that left the chat about 35 columns and, at 40, no visible prompt. `ctrl+x b` opens it, `esc` closes it |
 | `ctrl+o` expands / collapses all tool output; the collapsed hint names the key | TS output is click-only, which leaves it unreachable from the keyboard |
+| One base system prompt, written for this port | upstream ships a prompt per provider family; those name tools and behaviours this port does not have |
+| `instructions` URLs are not fetched | a system prompt that depends on the network changes, or fails, on its own schedule |
+| The environment block gives the session's start date, not today's | a prompt that changes at midnight breaks the prompt cache and invalidates stored reasoning bound to it |
+| Doom-loop detection compares across steps | upstream only compares calls within one assistant message, which misses the usual loop of one call per step |
+| A step cut off by the output limit is continued (up to three times) | upstream settles it as a normal finish, which ends the turn mid-answer |
+| A failed tool's output is kept alongside its error | the output of a failing build or test is the reason it was run |
+| `edit` falls back to whitespace- and escape-tolerant matching only | upstream's block-anchor and context-aware replacers can select the wrong block |
+| `edit` checks staleness only for files the session has read; `write` requires a read before overwriting | the read record is per process, so a hard "must read first" on `edit` would misfire after a restart, and `oldString` already has to match |
 | `/help` is a keyboard sheet | TS shows one sentence pointing at the palette, which does not list scroll, edit or interrupt keys |
 | `/` popup ranks name matches above description matches | TS fuzzy-scores; this port's substring filter was unranked, so `/mod` + enter ran a command that merely mentions models |
 | `NO_COLOR` is rewritten rather than merely stripped | selection becomes reverse video, muted text faint, dialogs sit on a cleared screen, terminal default colors are left alone; see TUI_RECOMENDATIONS §17 |

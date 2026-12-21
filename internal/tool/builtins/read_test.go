@@ -33,7 +33,64 @@ func mustRead(t *testing.T, read *ReadTool, input map[string]any) string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return readBody(out)
+}
+
+// readBody strips the note a page ends with ("End of file", "use offset=N to
+// continue"), leaving the numbered lines these tests are about. The note has
+// its own test: TestReadSaysWhetherMoreFollows.
+func readBody(out string) string {
+	if cut := strings.LastIndex(out, "\n\n("); cut >= 0 && strings.HasSuffix(out, ")") {
+		return out[:cut]
+	}
 	return out
+}
+
+func TestReadSaysWhetherMoreFollows(t *testing.T) {
+	read, _ := readFixture(t, "a.txt", "one\ntwo\nthree\nfour\n")
+	whole, err := read.Execute(context.Background(), map[string]any{"path": "a.txt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(whole, "(End of file - 4 lines total)") {
+		t.Errorf("a complete read must say so, got %q", whole)
+	}
+	page, err := read.Execute(context.Background(), map[string]any{"path": "a.txt", "limit": 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(page, "Showing lines 1-2") || !strings.Contains(page, "offset=3") {
+		t.Errorf("a partial read must say where to continue, got %q", page)
+	}
+	// A window that ends exactly on the last line is the end of the file,
+	// not a page with more behind it.
+	exact, err := read.Execute(context.Background(), map[string]any{"path": "a.txt", "offset": 3, "limit": 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(exact, "(End of file - 4 lines total)") {
+		t.Errorf("got %q", exact)
+	}
+}
+
+// One page is bounded in bytes as well as lines: two thousand long lines are
+// megabytes otherwise.
+func TestReadCapsAPageInBytes(t *testing.T) {
+	var body strings.Builder
+	for i := 0; i < 500; i++ {
+		body.WriteString(strings.Repeat("x", 1000) + "\n")
+	}
+	read, _ := readFixture(t, "wide.txt", body.String())
+	out, err := read.Execute(context.Background(), map[string]any{"path": "wide.txt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) > maxReadBytes+2048 {
+		t.Fatalf("page is %d bytes, cap is %d", len(out), maxReadBytes)
+	}
+	if !strings.Contains(out, "Output capped at 50 KB") || !strings.Contains(out, "use offset=") {
+		t.Errorf("a capped page must say how to continue, got tail %q", out[len(out)-120:])
+	}
 }
 
 // Line numbers are the whole point of the format: they are what an edit or a

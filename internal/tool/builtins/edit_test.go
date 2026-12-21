@@ -241,7 +241,7 @@ func TestEditRefusesAmbiguousMatchWithoutReplaceAll(t *testing.T) {
 	_, err := edit.Execute(context.Background(), map[string]any{
 		"path": target, "oldString": "dup", "newString": "one",
 	})
-	if err == nil || !strings.Contains(err.Error(), "multiple exact matches") {
+	if err == nil || !strings.Contains(err.Error(), "Found 2 matches for oldString") {
 		t.Fatalf("expected a multiple-match refusal, got %v", err)
 	}
 	if got := readRaw(t, target); got != original {

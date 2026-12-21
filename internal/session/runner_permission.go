@@ -40,6 +40,11 @@ func (g *EnginePermissionGate) Denied(input ToolPermissionInput) error {
 	})
 }
 
+// Disabled implements PermissionDisabler.
+func (g *EnginePermissionGate) Disabled(sessionID, agent string, actions []string) map[string]bool {
+	return g.Engine.Disabled(sessionID, agent, actions)
+}
+
 // SessionRules resolves a session-scoped ruleset, if one was stored. Subagent
 // sessions carry a ruleset derived from their parent's grants intersected with
 // the subagent's own (see DeriveSubagentPermissions), which must win over the
@@ -124,6 +129,12 @@ func (g *AutoAnswerGate) Assert(ctx context.Context, input ToolPermissionInput) 
 // tool call exactly as it would under the default gate.
 func (g *AutoAnswerGate) Denied(input ToolPermissionInput) error {
 	return g.Engine.Denied(g.input(input))
+}
+
+// Disabled implements PermissionDisabler: what the rules refuse outright is
+// refused under --auto too, so it is not advertised either.
+func (g *AutoAnswerGate) Disabled(sessionID, agent string, actions []string) map[string]bool {
+	return g.Engine.Disabled(sessionID, agent, actions)
 }
 
 func (g *AutoAnswerGate) input(input ToolPermissionInput) permission.AssertInput {

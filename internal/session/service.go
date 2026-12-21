@@ -108,13 +108,17 @@ func (s *Service) Create(ctx context.Context, input CreateInput) (Info, error) {
 		}
 	}
 	return Info{
-		ID:          sessionID,
-		ProjectID:   projectID,
-		ParentID:    input.ParentID,
-		Agent:       input.Agent,
-		Title:       title,
-		Directory:   directory,
-		Version:     "1",
+		ID:        sessionID,
+		ProjectID: projectID,
+		ParentID:  input.ParentID,
+		Agent:     input.Agent,
+		Title:     title,
+		Directory: directory,
+		Version:   "1",
+		// The pinned model is part of what was created: a client that shows
+		// the session's model reads it from here, and would otherwise show
+		// the default until its next fetch.
+		Model:       input.Model,
 		TimeCreated: now,
 		TimeUpdated: now,
 	}, nil

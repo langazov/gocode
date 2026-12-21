@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/langazov/gocode-go/internal/db"
@@ -22,7 +23,15 @@ func NewTodoTool(database *db.DB) *TodoTool {
 func (t *TodoTool) Name() string { return "todowrite" }
 
 func (t *TodoTool) Description() string {
-	return "Create and maintain a structured task list for the current coding session. Use it to track progress during multi-step work and keep todo statuses current."
+	return strings.Join([]string{
+		"Create and maintain the task list for this session. The user sees it, so it also shows them your progress.",
+		"",
+		"Usage:",
+		"- Use it for work with three or more distinct steps, or when the user gives several tasks. Skip it for a single straightforward change or a question.",
+		"- Each call replaces the whole list: send every item, with its current status (pending, in_progress, completed, cancelled).",
+		"- Keep exactly one item in_progress. Mark an item completed as soon as it is done, not in a batch at the end, and only when it is actually finished and verified.",
+		"- Add items you discover along the way; cancel ones that turn out not to be needed.",
+	}, "\n")
 }
 
 func (t *TodoTool) InputSchema() map[string]any {

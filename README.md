@@ -374,6 +374,15 @@ Config is JSON, merged from global and project scope:
 See [documentation/07-configuration.md](documentation/07-configuration.md) for
 every key.
 
+### Project instructions
+
+Put an `AGENTS.md` in your repository and gocode sends it with every request:
+build and test commands, conventions, things not to touch. It is read from the
+repository root down to the directory you start in, after a global
+`~/.config/gocode/AGENTS.md` (or `~/.claude/CLAUDE.md` if that does not
+exist). `CLAUDE.md` is used when a project has no `AGENTS.md`, and the
+`instructions` config key adds more files.
+
 ### Settings sync
 
 Sign in to gocoder.org and your settings back up there, one encrypted copy

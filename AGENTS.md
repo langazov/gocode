@@ -78,7 +78,11 @@ Goroutines that run foreign or model-driven code (a tool, a provider stream, a s
 
 ### Runner loop
 
-`Runner.Run()` in `internal/session/runner.go` drains eligible durable work for one session. `Coordinator[string]` serializes execution per session ID while allowing different sessions to run concurrently. `Execution` routes session-ID keyed execution to a process-local runner. The runner also assembles each turn's system prompt: the agent's own prompt, then the `<available_skills>` block (`Runner.Skills` — without it the model cannot discover a skill by name), then the plugin `system.transform` hook.
+`Runner.Run()` in `internal/session/runner.go` drains eligible durable work for one session. `Coordinator[string]` serializes execution per session ID while allowing different sessions to run concurrently. `Execution` routes session-ID keyed execution to a process-local runner. The runner also assembles each turn's system prompt (`internal/session/system.go`): the agent's own prompt or `prompt/base.txt`, the environment block, the instruction files (`AGENTS.md` and friends), the `<available_skills>` block (`Runner.Skills` — without it the model cannot discover a skill by name), MCP server instructions, then the plugin `system.transform` hook.
+
+**Keep requests append-only.** The system prompt, the tool list and earlier messages should not change between the steps of a conversation: they head the prompt cache, and Anthropic's newer models bind stored thinking blocks to everything before them and reject a request whose prefix changed (`internal/llm/anthropic/prefix.go` recovers, at a cost). Do not put the clock or working-tree state in the system prompt; say new things in a new message at the end.
+
+Tool results are bounded in `executeTool` (`tool_output.go`): over 2000 lines or 50 KB, the model gets the head and a path under `<data>/tool-output/`. A full context is answered first by pruning old tool outputs (`context_budget.go`), then by summarizing.
 
 ### SQLite and concurrency
 
@@ -154,5 +158,5 @@ The Homebrew formula (`script/brew-formula.sh`, pushed to `langazov/homebrew-tap
 - **Version ldflags target `internal/installation`**, not `main`. The Makefile has a comment about a bug where `-X main.version` silently failed because the symbol doesn't exist.
 - **Background goroutines must never write to stderr** when the TUI is up — it owns the alternate screen. Use `global.LogBackground()` which appends to a log file instead.
 - **`bootStack()` must be called before any global init** — `global.Init()` creates XDG directories first, then `bootStack()` builds the runtime.
-- **Model resolution precedence**: explicit flag > last-used model (persisted per directory) > config `"model"` > built-in default `anthropic/claude-sonnet-4-5`.
+- **Model resolution precedence**: explicit flag > last-used model (persisted globally, in any directory) > config `"model"` > built-in default `anthropic/claude-sonnet-4-5`.
 - **`GOCODE_PURE=1`** and `AGENT=1`/`GOCODE=1` are set in `runMain()`. Background subagents require `GOCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true` or `GOCODE_EXPERIMENTAL=true`.
