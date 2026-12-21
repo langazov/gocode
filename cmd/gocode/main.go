@@ -332,7 +332,7 @@ func serverHandler(handler http.Handler) http.Handler {
 // resolveModelFlag applies precedence: explicit flag wins, then config,
 // then the built-in default.
 // resolveModelFlag applies the model precedence: explicit flag > last-used
-// model (persisted per directory) > config "model" > built-in default.
+// model (persisted globally) > config "model" > built-in default.
 func resolveModelFlag(modelFlag string, lastUsed modelstate.Ref, configModel string) string {
 	if modelFlag != "" {
 		return modelFlag

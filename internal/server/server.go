@@ -776,7 +776,7 @@ func (s *Server) setModel(w http.ResponseWriter, r *http.Request) {
 	s.switchedMu.Lock()
 	s.switchedModel = &session.ModelRef{ProviderID: body.ProviderID, ID: body.ID, Variant: variant}
 	s.switchedMu.Unlock()
-	// Remember the last-used model per directory so restarts resume with it.
+	// Remember the last-used model so restarts resume with it, in any directory.
 	if info, err := s.Session.Get(r.Context(), sessionID); err == nil && info != nil {
 		_ = modelstate.Save(info.Directory, modelstate.Ref{
 			ProviderID: body.ProviderID, ModelID: body.ID, Variant: variant,

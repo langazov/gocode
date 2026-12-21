@@ -158,5 +158,5 @@ The Homebrew formula (`script/brew-formula.sh`, pushed to `langazov/homebrew-tap
 - **Version ldflags target `internal/installation`**, not `main`. The Makefile has a comment about a bug where `-X main.version` silently failed because the symbol doesn't exist.
 - **Background goroutines must never write to stderr** when the TUI is up — it owns the alternate screen. Use `global.LogBackground()` which appends to a log file instead.
 - **`bootStack()` must be called before any global init** — `global.Init()` creates XDG directories first, then `bootStack()` builds the runtime.
-- **Model resolution precedence**: explicit flag > last-used model (persisted per directory) > config `"model"` > built-in default `anthropic/claude-sonnet-4-5`.
+- **Model resolution precedence**: explicit flag > last-used model (persisted globally, in any directory) > config `"model"` > built-in default `anthropic/claude-sonnet-4-5`.
 - **`GOCODE_PURE=1`** and `AGENT=1`/`GOCODE=1` are set in `runMain()`. Background subagents require `GOCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true` or `GOCODE_EXPERIMENTAL=true`.

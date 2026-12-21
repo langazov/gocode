@@ -303,9 +303,9 @@ Paths follow the XDG spec (`internal/global/global.go`):
 | Path | Holds |
 |---|---|
 | `$XDG_CONFIG_HOME/gocode/` | `gocode.json`, `auth.json` |
-| `$XDG_DATA_HOME/gocode/` | `gocode.db`, `log/`, `repos/` |
+| `$XDG_DATA_HOME/gocode/` | `gocode.db`, `log/`, `repos/`, `tool-output/`, `model-state.json` (the last-used model, shared by every directory) |
 | `$XDG_CACHE_HOME/gocode/` | models.dev cache, `bin/` |
-| `$XDG_STATE_HOME/gocode/` | per-directory state (last model, …) |
+| `$XDG_STATE_HOME/gocode/` | per-directory state |
 | `./.gocode/` | project agents, commands, skills |
 | `./AGENTS.md` | project instructions |
 
